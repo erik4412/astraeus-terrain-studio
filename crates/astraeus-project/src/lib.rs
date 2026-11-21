@@ -1,10 +1,13 @@
-//! Project persistence and heightmap export. No UI dependencies.
+//! Project persistence, Roblox export and mesh import. No UI dependencies.
 //!
-//! The project format (`.astraeus`) is Astraeus's own editing format. It is
-//! deliberately separate from the future Worldforger interchange package.
+//! The project format (`.astraeus`) is Astraeus's own editing format and is
+//! deliberately separate from any future Worldforger interchange package.
 
 pub mod export;
 pub mod format;
+pub mod obj;
+pub mod project;
 
-pub use export::{ExportReport, ExportSettings, analyze_export, export_heightmap};
-pub use format::{ProjectError, decode_project, encode_project, load_project, save_project};
+pub use export::{ExportContext, ExportReport, ExportSettings, Resolution};
+pub use format::ProjectError;
+pub use project::{decode_document, encode_document, load_document, save_document};

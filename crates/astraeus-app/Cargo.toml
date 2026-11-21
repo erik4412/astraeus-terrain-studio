@@ -7,10 +7,12 @@ edition.workspace = true
 astraeus-core = { version = "0.1.0", path = "../astraeus-core" }
 astraeus-project = { version = "0.1.0", path = "../astraeus-project" }
 astraeus-render = { version = "0.1.0", path = "../astraeus-render" }
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "persistence"] }
 egui-wgpu = "0.37"
 glam = "0.34.3"
+png = "0.18.1"
 rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 

@@ -1,105 +1,94 @@
-//! Undo/redo of committed edits stored as exact before/after patches.
+//! Snapshot history. Each entry is a whole [`Document`] whose rasters share
+//! unchanged tiles with neighbouring entries, so undo/redo restore heights,
+//! masks, materials, layers and splines exactly. Memory is bounded by a byte
+//! budget over unshared tiles; the oldest entries are dropped first.
 
-use crate::heightfield::{Heightfield, Rect};
+use crate::document::Document;
 
-pub struct Patch {
-    pub(crate) rect: Rect,
-    pub(crate) before: Vec<f32>,
-    pub(crate) after: Vec<f32>,
-}
-
-/// One undoable change. Every command (brush stroke today; layers, splines or
-/// AI results later) must reduce to an `Edit` so history stays exact.
-pub struct Edit {
-    label: String,
-    patches: Vec<Patch>,
-    bounds: Rect,
+pub struct Entry {
+    pub label: String,
+    pub doc: Document,
+    bytes: usize,
     id: u64,
 }
 
-impl Edit {
-    pub(crate) fn new(label: &str, patches: Vec<Patch>) -> Option<Self> {
-        let bounds = patches.iter().map(|p| p.rect).reduce(Rect::union)?;
-        Some(Self { label: label.to_owned(), patches, bounds, id: 0 })
-    }
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-    pub fn bounds(&self) -> Rect {
-        self.bounds
-    }
-    pub fn byte_size(&self) -> usize {
-        self.patches.iter().map(|p| (p.before.len() + p.after.len()) * 4).sum()
-    }
-}
-
-/// Linear history. `state_id` identifies the current terrain state so callers
-/// can tell whether it matches the last saved one.
 pub struct History {
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
-    max_entries: usize,
+    entries: Vec<Entry>,
+    index: usize,
+    budget: usize,
     next_id: u64,
-    base_id: u64,
 }
 
 impl History {
-    pub fn new(max_entries: usize) -> Self {
-        Self { undo: Vec::new(), redo: Vec::new(), max_entries: max_entries.max(1), next_id: 1, base_id: 0 }
+    pub fn new(doc: Document, budget_bytes: usize) -> Self {
+        let bytes = doc.unshared_bytes(None);
+        Self { entries: vec![Entry { label: "Open".into(), doc, bytes, id: 0 }], index: 0, budget: budget_bytes, next_id: 1 }
     }
 
-    /// Records an already-applied edit and clears redo.
-    pub fn push(&mut self, mut edit: Edit) {
-        edit.id = self.next_id;
+    /// Records `doc` as the new current state and clears redo.
+    pub fn push(&mut self, label: &str, doc: Document) {
+        self.entries.truncate(self.index + 1);
+        let bytes = doc.unshared_bytes(Some(&self.entries[self.index].doc));
+        self.entries.push(Entry { label: label.into(), doc, bytes, id: self.next_id });
         self.next_id += 1;
-        self.redo.clear();
-        self.undo.push(edit);
-        if self.undo.len() > self.max_entries {
-            // shortcut: count-based cap; switch to a byte budget when large terrains make entries big.
-            let dropped = self.undo.remove(0);
-            self.base_id = dropped.id;
+        self.index += 1;
+        while self.byte_size() > self.budget && self.index > 1 {
+            self.entries.remove(0);
+            self.index -= 1;
         }
     }
 
-    pub fn undo(&mut self, field: &mut Heightfield) -> Option<Rect> {
-        let e = self.undo.pop()?;
-        for p in &e.patches {
-            field.write_rect(p.rect, &p.before);
-        }
-        let r = e.bounds;
-        self.redo.push(e);
-        Some(r)
+    pub fn current(&self) -> &Document {
+        &self.entries[self.index].doc
     }
 
-    pub fn redo(&mut self, field: &mut Heightfield) -> Option<Rect> {
-        let e = self.redo.pop()?;
-        for p in &e.patches {
-            field.write_rect(p.rect, &p.after);
+    pub fn undo(&mut self) -> Option<&Document> {
+        if self.index == 0 {
+            return None;
         }
-        let r = e.bounds;
-        self.undo.push(e);
-        Some(r)
+        self.index -= 1;
+        Some(&self.entries[self.index].doc)
+    }
+
+    pub fn redo(&mut self) -> Option<&Document> {
+        if self.index + 1 >= self.entries.len() {
+            return None;
+        }
+        self.index += 1;
+        Some(&self.entries[self.index].doc)
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.index > 0
     }
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.index + 1 < self.entries.len()
     }
     pub fn undo_label(&self) -> Option<&str> {
-        self.undo.last().map(Edit::label)
+        self.can_undo().then(|| self.entries[self.index].label.as_str())
     }
     pub fn redo_label(&self) -> Option<&str> {
-        self.redo.last().map(Edit::label)
+        self.entries.get(self.index + 1).map(|e| e.label.as_str())
     }
+    /// Identifies the current state (for unsaved-change tracking).
     pub fn state_id(&self) -> u64 {
-        self.undo.last().map_or(self.base_id, |e| e.id)
+        self.entries[self.index].id
     }
+    /// (undo steps available, redo steps available)
     pub fn len(&self) -> (usize, usize) {
-        (self.undo.len(), self.redo.len())
+        (self.index, self.entries.len() - 1 - self.index)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.len() <= 1
     }
     pub fn byte_size(&self) -> usize {
-        self.undo.iter().chain(&self.redo).map(Edit::byte_size).sum()
+        self.entries.iter().map(|e| e.bytes).sum()
+    }
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+    /// Labels oldest → newest and the current index.
+    pub fn labels(&self) -> (Vec<&str>, usize) {
+        (self.entries.iter().map(|e| e.label.as_str()).collect(), self.index)
     }
 }

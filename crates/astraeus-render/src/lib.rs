@@ -1,22 +1,27 @@
-//! GPU terrain display, camera and picking.
+//! GPU terrain display, overlays, supporting meshes, camera and picking.
 //!
-//! Heights live in an `R32Float` texture that the vertex shader samples; the
-//! grid itself is implicit (vertex index → sample). Edits upload only the
-//! dirty rectangle. The viewport renders into an offscreen MSAA target that
-//! the UI composites as an image.
+//! Heights (R32Float), resolved materials (R8Uint) and masks (RGBA8:
+//! protection, selection, layer mask) live in textures sampled by the shaders;
+//! the terrain grid itself is implicit (vertex index → sample). Edits upload
+//! only dirty rectangles. Depth is reversed-Z with an infinite far plane, so
+//! precision holds from 0.05 studs to tens of thousands of studs.
 
 pub mod camera;
 pub mod pick;
 
+use std::collections::HashMap;
+
 use astraeus_core::{Heightfield, Rect};
 use bytemuck::{Pod, Zeroable};
 pub use camera::Camera;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 pub use pick::{HeightBounds, pick};
+use wgpu::util::DeviceExt;
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
+const INSTANCE_STRIDE: u64 = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -28,9 +33,58 @@ struct Globals {
     brush: [f32; 4],
     brush_color: [f32; 4],
     brush_extra: [f32; 4],
-    flags: [f32; 4],
+    mode: [f32; 4],
+    overlays: [f32; 4],
     hull: [f32; 4],
     light_dir: [f32; 4],
+    palette: [[f32; 4]; 24],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct ColorVertex {
+    pub pos: [f32; 3],
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeshVertex {
+    pos: [f32; 3],
+    normal: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorMode {
+    Clay,
+    Elevation,
+    Slope,
+    Material,
+}
+
+impl ColorMode {
+    pub const ALL: [ColorMode; 4] = [ColorMode::Clay, ColorMode::Elevation, ColorMode::Slope, ColorMode::Material];
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorMode::Clay => "Shaded",
+            ColorMode::Elevation => "Elevation",
+            ColorMode::Slope => "Slope",
+            ColorMode::Material => "Material",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewOptions {
+    pub color_mode: ColorMode,
+    pub wireframe: bool,
+    /// Contour interval in studs; 0 hides contours.
+    pub contour_interval: f32,
+    pub grid: bool,
+    pub show_protection: bool,
+    pub show_selection: bool,
+    pub show_layer_mask: bool,
+    pub water: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,32 +92,57 @@ pub struct BrushVisual {
     pub x: f32,
     pub z: f32,
     pub radius: f32,
-    /// Linear RGB.
     pub color: [f32; 3],
-    /// Falloff curve index matching `Falloff::ALL`.
     pub falloff: u32,
-    /// World Y of the flatten target to preview.
     pub flatten_y: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ViewOptions {
-    pub wireframe: bool,
-    pub elevation_colors: bool,
-    pub grid: bool,
+pub struct MeshInstance<'a> {
+    pub key: &'a str,
+    pub model: Mat4,
+    pub color: [f32; 3],
+}
+
+pub struct FrameInputs<'a> {
+    pub size: [u32; 2],
+    pub camera: &'a Camera,
+    pub field: &'a Heightfield,
+    pub color_range: (f32, f32),
+    pub brush: Option<BrushVisual>,
+    pub view: ViewOptions,
+    pub water_y: Option<f32>,
+    pub lines: &'a [ColorVertex],
+    pub triangles: &'a [ColorVertex],
+    pub meshes: &'a [MeshInstance<'a>],
+    /// Linear RGB per material index.
+    pub palette: &'a [[f32; 3]],
+}
+
+struct GpuMesh {
+    vertices: wgpu::Buffer,
+    count: u32,
 }
 
 pub struct ViewportRenderer {
     terrain_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    tri_pipeline: wgpu::RenderPipeline,
+    mesh_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    inst_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     heights: wgpu::Texture,
+    materials: wgpu::Texture,
+    masks: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     indices: wgpu::Buffer,
     index_count: u32,
     dims: (u32, u32),
     targets: Option<Targets>,
+    meshes: HashMap<String, GpuMesh>,
+    dyn_buffer: Option<(wgpu::Buffer, u64)>,
+    inst_buffer: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
 }
 
 struct Targets {
@@ -79,51 +158,68 @@ impl ViewportRenderer {
             label: Some("terrain.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("terrain.wgsl").into()),
         });
+        let tex_entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                tex_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                tex_entry(2, wgpu::TextureSampleType::Uint),
+                tex_entry(3, wgpu::TextureSampleType::Float { filterable: false }),
             ],
+        });
+        let inst_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh instance"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(80),
+                },
+                count: None,
+            }],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("terrain"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |label, vs, fs, depth_write, blend: Option<wgpu::BlendState>, cull| {
+        let mesh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh"),
+            bind_group_layouts: &[Some(&layout), Some(&inst_layout)],
+            immediate_size: 0,
+        });
+        let color_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+        let mesh_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+        let make = |label: &str,
+                    layout: &wgpu::PipelineLayout,
+                    vs: &str,
+                    fs: &str,
+                    buffers: &[Option<wgpu::VertexBufferLayout>],
+                    topology,
+                    depth_write: bool,
+                    blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+                layout: Some(layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+                primitive: wgpu::PrimitiveState { topology, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -132,66 +228,93 @@ impl ViewportRenderer {
                     module: &shader,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR_FORMAT,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let terrain_pipeline = pipeline("terrain", "vs_terrain", "fs_terrain", true, None, None);
-        let overlay_pipeline =
-            pipeline("overlay", "vs_overlay", "fs_overlay", false, Some(wgpu::BlendState::ALPHA_BLENDING), None);
+        let tri = wgpu::PrimitiveTopology::TriangleList;
+        let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let color_buf = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ColorVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &color_attrs,
+        })];
+        let mesh_buf = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<MeshVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &mesh_attrs,
+        })];
+        let terrain_pipeline = make("terrain", &pl, "vs_terrain", "fs_terrain", &[], tri, true, None);
+        let overlay_pipeline = make("overlay", &pl, "vs_overlay", "fs_overlay", &[], tri, false, alpha);
+        let line_pipeline = make("lines", &pl, "vs_color", "fs_color", &color_buf, wgpu::PrimitiveTopology::LineList, false, alpha);
+        let tri_pipeline = make("triangles", &pl, "vs_color", "fs_color", &color_buf, tri, false, alpha);
+        let mesh_pipeline = make("mesh", &mesh_pl, "vs_mesh", "fs_mesh", &mesh_buf, tri, true, None);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (heights, bind_group, indices, index_count) = Self::terrain_resources(device, &layout, &uniforms, field);
+        let (heights, materials, masks, bind_group, indices, index_count) = Self::terrain_resources(device, &layout, &uniforms, field);
         let mut r = Self {
             terrain_pipeline,
             overlay_pipeline,
+            line_pipeline,
+            tri_pipeline,
+            mesh_pipeline,
             layout,
+            inst_layout,
             uniforms,
             heights,
+            materials,
+            masks,
             bind_group,
             indices,
             index_count,
             dims: (field.spec().columns, field.spec().rows),
             targets: None,
+            meshes: HashMap::new(),
+            dyn_buffer: None,
+            inst_buffer: None,
         };
-        r.upload_region(queue, field, field.spec().full_rect());
+        r.upload_heights(queue, field, field.spec().full_rect());
         r
     }
 
+    #[allow(clippy::type_complexity)]
     fn terrain_resources(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         uniforms: &wgpu::Buffer,
         field: &Heightfield,
-    ) -> (wgpu::Texture, wgpu::BindGroup, wgpu::Buffer, u32) {
+    ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup, wgpu::Buffer, u32) {
         let s = field.spec();
-        let heights = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("heights"),
-            size: wgpu::Extent3d { width: s.columns, height: s.rows, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let view = heights.create_view(&Default::default());
+        let tex = |label, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: s.columns, height: s.rows, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let heights = tex("heights", wgpu::TextureFormat::R32Float);
+        let materials = tex("materials", wgpu::TextureFormat::R8Uint);
+        let masks = tex("masks", wgpu::TextureFormat::Rgba8Unorm);
+        let (hv, mv, kv) = (heights.create_view(&Default::default()), materials.create_view(&Default::default()), masks.create_view(&Default::default()));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain"),
             layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hv) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mv) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&kv) },
             ],
         });
         let (c, r) = (s.columns, s.rows);
@@ -200,49 +323,74 @@ impl ViewportRenderer {
             for i in 0..c - 1 {
                 let a = j * c + i;
                 let (b, cc, d) = (a + 1, a + c + 1, a + c);
-                // Diagonal a→cc matches Heightfield::surface_height.
                 idx.extend_from_slice(&[a, cc, b, a, d, cc]);
             }
         }
-        let indices = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("grid indices"),
-                contents: bytemuck::cast_slice(&idx),
-                usage: wgpu::BufferUsages::INDEX,
-            },
-        );
-        (heights, bind_group, indices, idx.len() as u32)
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grid indices"),
+            contents: bytemuck::cast_slice(&idx),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        (heights, materials, masks, bind_group, indices, idx.len() as u32)
     }
 
-    /// Replaces the terrain (new or opened project).
+    /// Replaces the terrain dimensions if needed and uploads all heights.
     pub fn set_terrain(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, field: &Heightfield) {
         let dims = (field.spec().columns, field.spec().rows);
         if dims != self.dims {
-            let (h, bg, i, n) = Self::terrain_resources(device, &self.layout, &self.uniforms, field);
-            (self.heights, self.bind_group, self.indices, self.index_count, self.dims) = (h, bg, i, n, dims);
+            let (h, m, k, bg, i, n) = Self::terrain_resources(device, &self.layout, &self.uniforms, field);
+            (self.heights, self.materials, self.masks, self.bind_group, self.indices, self.index_count, self.dims) = (h, m, k, bg, i, n, dims);
         }
-        self.upload_region(queue, field, field.spec().full_rect());
+        self.upload_heights(queue, field, field.spec().full_rect());
     }
 
-    /// Uploads only `rect` of the height raster.
-    pub fn upload_region(&mut self, queue: &wgpu::Queue, field: &Heightfield, rect: Rect) {
-        let rect = rect.intersect(field.spec().full_rect());
-        if rect.is_empty() {
-            return;
-        }
-        let data = field.read_rect(rect);
+    fn write(queue: &wgpu::Queue, tex: &wgpu::Texture, rect: Rect, bytes: &[u8], bpp: u32) {
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.heights,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: rect.x0, y: rect.y0, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(rect.width() * 4), rows_per_image: None },
+            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: rect.x0, y: rect.y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+            bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(rect.width() * bpp), rows_per_image: None },
             wgpu::Extent3d { width: rect.width(), height: rect.height(), depth_or_array_layers: 1 },
         );
+    }
+
+    pub fn upload_heights(&mut self, queue: &wgpu::Queue, field: &Heightfield, rect: Rect) {
+        let rect = rect.intersect(field.spec().full_rect());
+        if !rect.is_empty() {
+            Self::write(queue, &self.heights, rect, bytemuck::cast_slice(&field.read_rect(rect)), 4);
+        }
+    }
+
+    /// `values` row-major over `rect`.
+    pub fn upload_materials(&mut self, queue: &wgpu::Queue, rect: Rect, values: &[u8]) {
+        if !rect.is_empty() {
+            Self::write(queue, &self.materials, rect, values, 1);
+        }
+    }
+
+    /// RGBA8 per sample: protection, selection, layer mask, unused (row-major over `rect`).
+    pub fn upload_masks(&mut self, queue: &wgpu::Queue, rect: Rect, rgba: &[u8]) {
+        if !rect.is_empty() {
+            Self::write(queue, &self.masks, rect, rgba, 4);
+        }
+    }
+
+    pub fn has_mesh(&self, key: &str) -> bool {
+        self.meshes.contains_key(key)
+    }
+
+    /// Uploads flat-shaded triangles (3 vertices per triangle) for `key`.
+    pub fn add_mesh(&mut self, device: &wgpu::Device, key: &str, positions: &[[f32; 3]], normals: &[[f32; 3]]) {
+        let verts: Vec<MeshVertex> = positions.iter().zip(normals).map(|(p, n)| MeshVertex { pos: *p, normal: *n }).collect();
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mesh"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.meshes.insert(key.to_owned(), GpuMesh { vertices, count: verts.len() as u32 });
+    }
+
+    pub fn remove_mesh(&mut self, key: &str) {
+        self.meshes.remove(key);
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
@@ -273,46 +421,102 @@ impl ViewportRenderer {
         true
     }
 
-    /// The resolved colour of the last frame (for compositing in the UI).
     pub fn output_view(&self) -> Option<&wgpu::TextureView> {
         self.targets.as_ref().map(|t| &t.resolve)
     }
 
+    fn vertex_buffer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) -> wgpu::Buffer {
+        let need = (data.len() as u64).max(64).next_power_of_two();
+        if self.dyn_buffer.as_ref().is_none_or(|(_, cap)| *cap < need) {
+            let b = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("overlay vertices"),
+                size: need,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.dyn_buffer = Some((b, need));
+        }
+        let b = self.dyn_buffer.as_ref().unwrap().0.clone();
+        if !data.is_empty() {
+            queue.write_buffer(&b, 0, data);
+        }
+        b
+    }
+
     /// Renders one viewport frame. Returns true when the output texture was recreated.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        size: [u32; 2],
-        camera: &Camera,
-        field: &Heightfield,
-        color_range: (f32, f32),
-        brush: Option<BrushVisual>,
-        view: ViewOptions,
-    ) -> bool {
-        let size = [size[0].max(1), size[1].max(1)];
+    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, f: FrameInputs) -> bool {
+        let size = [f.size[0].max(1), f.size[1].max(1)];
         let recreated = self.ensure_targets(device, size);
-        let s = field.spec();
+        let s = f.field.spec();
         let (fw, fl) = s.footprint();
         let half = s.spacing * 0.5;
-        let eye = camera.eye();
-        let b = brush;
+        let eye = f.camera.eye();
+        let b = f.brush;
+        let mut palette = [[0.0f32; 4]; 24];
+        for (k, c) in f.palette.iter().take(24).enumerate() {
+            palette[k] = [c[0], c[1], c[2], 1.0];
+        }
+        let v = f.view;
+        let flag = |b: bool| b as u32 as f32;
+        let mode = match v.color_mode {
+            ColorMode::Clay => 0.0,
+            ColorMode::Elevation => 1.0,
+            ColorMode::Slope => 2.0,
+            ColorMode::Material => 3.0,
+        };
         let g = Globals {
-            view_proj: camera.view_proj(size[0] as f32 / size[1] as f32).to_cols_array_2d(),
-            camera_pos: [eye.x, eye.y, eye.z, camera.distance],
+            view_proj: f.camera.view_proj(size[0] as f32 / size[1] as f32).to_cols_array_2d(),
+            camera_pos: [eye.x, eye.y, eye.z, f.camera.distance],
             origin_spacing: [s.origin[0], s.origin[1], s.origin[2], s.spacing],
-            dims: [s.columns as f32, s.rows as f32, color_range.0, color_range.1],
+            dims: [s.columns as f32, s.rows as f32, f.color_range.0, f.color_range.1],
             brush: b.map_or([0.0; 4], |b| [b.x, b.z, b.radius, 1.0]),
             brush_color: b.map_or([0.0; 4], |b| [b.color[0], b.color[1], b.color[2], 1.0]),
-            brush_extra: b.map_or([0.0; 4], |b| {
-                [b.flatten_y.unwrap_or(0.0), b.flatten_y.is_some() as u32 as f32, b.falloff as f32, 0.0]
-            }),
-            flags: [view.wireframe as u32 as f32, view.elevation_colors as u32 as f32, view.grid as u32 as f32, camera.ortho as u32 as f32],
+            brush_extra: b.map_or([0.0; 4], |b| [b.flatten_y.unwrap_or(0.0), flag(b.flatten_y.is_some()), b.falloff as f32, 0.5]),
+            mode: [mode, flag(v.wireframe), v.contour_interval.max(0.0), flag(v.grid)],
+            overlays: [flag(v.show_protection), flag(v.show_selection), flag(v.show_layer_mask), flag(f.water_y.is_some() && v.water)],
             hull: [s.origin[0] + half, s.origin[2] + half, s.origin[0] + fw - half, s.origin[2] + fl - half],
-            light_dir: { let l = Vec3::new(0.6, 0.5, 0.3).normalize(); [l.x, l.y, l.z, 0.0] },
+            light_dir: {
+                let l = Vec3::new(0.6, 0.5, 0.3).normalize();
+                [l.x, l.y, l.z, f.water_y.unwrap_or(0.0)]
+            },
+            palette,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&g));
+        // Overlay geometry: lines then triangles in one buffer.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(bytemuck::cast_slice(f.lines));
+        bytes.extend_from_slice(bytemuck::cast_slice(f.triangles));
+        let vb = self.vertex_buffer(device, queue, &bytes);
+        // Mesh instance uniforms.
+        let drawable: Vec<&MeshInstance> = f.meshes.iter().filter(|m| self.meshes.contains_key(m.key)).collect();
+        if !drawable.is_empty() {
+            let need = INSTANCE_STRIDE * drawable.len() as u64;
+            if self.inst_buffer.as_ref().is_none_or(|(_, _, cap)| *cap < need) {
+                let cap = need.next_power_of_two();
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mesh instances"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mesh instances"),
+                    layout: &self.inst_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buf, offset: 0, size: wgpu::BufferSize::new(80) }),
+                    }],
+                });
+                self.inst_buffer = Some((buf, bg, cap));
+            }
+            let mut data = vec![0u8; need as usize];
+            for (k, m) in drawable.iter().enumerate() {
+                let o = k * INSTANCE_STRIDE as usize;
+                data[o..o + 64].copy_from_slice(bytemuck::cast_slice(&m.model.to_cols_array()));
+                data[o + 64..o + 80].copy_from_slice(bytemuck::cast_slice(&[m.color[0], m.color[1], m.color[2], 1.0f32]));
+            }
+            queue.write_buffer(&self.inst_buffer.as_ref().unwrap().0, 0, &data);
+        }
         let t = self.targets.as_ref().unwrap();
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
         {
@@ -329,7 +533,7 @@ impl ViewportRenderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -340,14 +544,49 @@ impl ViewportRenderer {
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.index_count, 0, 0..1);
-            let instances = if b.is_some_and(|b| b.flatten_y.is_some()) { 2 } else { 1 };
-            let first = if view.grid { 0 } else { 1 };
-            if first < instances {
-                pass.set_pipeline(&self.overlay_pipeline);
-                pass.draw(0..6, first..instances);
+            if let Some((_, bg, _)) = &self.inst_buffer {
+                pass.set_pipeline(&self.mesh_pipeline);
+                for (k, m) in drawable.iter().enumerate() {
+                    let gm = &self.meshes[m.key];
+                    pass.set_bind_group(1, bg, &[(k as u64 * INSTANCE_STRIDE) as u32]);
+                    pass.set_vertex_buffer(0, gm.vertices.slice(..));
+                    pass.draw(0..gm.count, 0..1);
+                }
+            }
+            pass.set_pipeline(&self.overlay_pipeline);
+            if v.grid {
+                pass.draw(0..6, 0..1);
+            }
+            if b.is_some_and(|b| b.flatten_y.is_some()) {
+                pass.draw(0..6, 1..2);
+            }
+            if f.water_y.is_some() && v.water {
+                pass.draw(0..6, 2..3);
+            }
+            let stride = std::mem::size_of::<ColorVertex>() as u64;
+            if !f.triangles.is_empty() {
+                pass.set_pipeline(&self.tri_pipeline);
+                pass.set_vertex_buffer(0, vb.slice(f.lines.len() as u64 * stride..));
+                pass.draw(0..f.triangles.len() as u32, 0..1);
+            }
+            if !f.lines.is_empty() {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..f.lines.len() as u32, 0..1);
             }
         }
         queue.submit([enc.finish()]);
         recreated
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    #[test]
+    fn wgsl_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(include_str!("terrain.wgsl")).unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("terrain.wgsl"))));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}"));
     }
 }

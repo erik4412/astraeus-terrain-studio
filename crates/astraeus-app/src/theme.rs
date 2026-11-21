@@ -7,6 +7,8 @@ pub const TEXT: Color32 = Color32::from_rgb(214, 214, 218);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(140, 142, 150);
 pub const WARN: Color32 = Color32::from_rgb(235, 120, 90);
 pub const OK: Color32 = Color32::from_rgb(120, 200, 150);
+pub const BAR: Color32 = Color32::from_rgb(22, 23, 26);
+pub const PANEL: Color32 = Color32::from_rgb(27, 28, 31);
 
 pub fn apply(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
@@ -40,6 +42,9 @@ pub fn apply(ctx: &egui::Context) {
     for s in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
         s.corner_radius = r;
     }
+    // Visible keyboard focus.
+    v.widgets.hovered.expansion = 0.5;
+    v.selection.stroke = Stroke::new(1.5, ACCENT);
     ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |s| {

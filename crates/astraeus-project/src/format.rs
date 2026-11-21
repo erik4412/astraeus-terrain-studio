@@ -1,4 +1,5 @@
-//! Versioned single-file project container.
+//! Project container version 1 (prototype 0.1): base heights only.
+//! Still read for migration; new saves use version 2 (`project.rs`).
 //!
 //! Layout (all integers little-endian):
 //! ```text

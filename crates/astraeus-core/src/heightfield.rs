@@ -213,7 +213,7 @@ impl Heightfield {
     pub fn heights(&self) -> &[f32] {
         &self.heights
     }
-    pub(crate) fn heights_mut(&mut self) -> &mut [f32] {
+    pub fn heights_mut(&mut self) -> &mut [f32] {
         &mut self.heights
     }
     pub fn index(&self, i: u32, j: u32) -> usize {
@@ -248,7 +248,7 @@ impl Heightfield {
     }
 
     /// Writes values for `rect` (row-major within the rect).
-    pub(crate) fn write_rect(&mut self, rect: Rect, values: &[f32]) {
+    pub fn write_rect(&mut self, rect: Rect, values: &[f32]) {
         let w = rect.width() as usize;
         for (r, j) in (rect.y0..rect.y1).enumerate() {
             let start = self.index(rect.x0, j);

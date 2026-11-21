@@ -1,0 +1,490 @@
+//! Project container version 2: the full editable [`Document`].
+//!
+//! Layout (integers little-endian):
+//! ```text
+//! 16 bytes  magic "ASTRAEUS-PROJECT"
+//! u32       container version (2)
+//! u32       manifest length N (≤ 16 MiB)
+//! N bytes   manifest, UTF-8 JSON
+//! u32       CRC-32 of the manifest
+//! M bytes   data blob: raster chunks referenced by the manifest
+//! ```
+//! Each raster is a [`ChunkRef`]: either a constant value or a byte range of
+//! the blob (f32 little-endian or u8, row-major, row 0 = min Z) with its own
+//! CRC-32. Chunks must lie inside the blob and the blob must end exactly at
+//! the last chunk. Version 1 files (base heights only) are read and migrated
+//! to a document with one empty sculpt layer; saving always writes version 2.
+
+use std::path::Path;
+
+use astraeus_core::document::{BlendMode, Layer, LayerSource, MeshObject};
+use astraeus_core::heightfield::{MAX_SAMPLES_PER_AXIS, check_height};
+use astraeus_core::{Document, Heightfield, Material, MaterialRule, Spline, TerrainSpec, TiledRaster};
+use serde::{Deserialize, Serialize};
+
+use crate::format::{self, MAGIC, ProjectError, save_bytes_atomically};
+
+pub const VERSION: u32 = 2;
+const MAX_MANIFEST: usize = 16 << 20;
+const MAX_LAYERS: usize = 256;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+struct ChunkRef {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    constant: Option<f64>,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    length: u64,
+    #[serde(default)]
+    crc32: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerEntry {
+    id: u64,
+    name: String,
+    visible: bool,
+    opacity: f32,
+    mode: BlendMode,
+    source: LayerSource,
+    delta: ChunkRef,
+    mask: Option<ChunkRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Terrain {
+    columns: u32,
+    rows: u32,
+    spacing_studs: f32,
+    origin_studs: [f32; 3],
+    height_units: String,
+    sample_convention: String,
+    axes: [String; 3],
+    raster_order: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format: String,
+    format_version: u32,
+    generator: String,
+    terrain: Terrain,
+    base: ChunkRef,
+    layers: Vec<LayerEntry>,
+    active_layer: u64,
+    protect: ChunkRef,
+    selection: ChunkRef,
+    selection_active: bool,
+    material_paint: ChunkRef,
+    material_rules: Vec<MaterialRule>,
+    default_material: Material,
+    splines: Vec<Spline>,
+    meshes: Vec<MeshObject>,
+    water_level: Option<f32>,
+    next_id: u64,
+}
+
+const FORMAT_NAME: &str = "astraeus-terrain-project";
+const ORDER: &str = "row-major; row 0 = min Z; column 0 = min X";
+
+struct Blob(Vec<u8>);
+
+impl Blob {
+    fn put_f32(&mut self, r: &TiledRaster<f32>) -> ChunkRef {
+        if let Some(v) = r.constant_value() {
+            return ChunkRef { kind: "f32".into(), constant: Some(v as f64), offset: 0, length: 0, crc32: 0 };
+        }
+        let start = self.0.len();
+        for v in r.to_vec() {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        ChunkRef {
+            kind: "f32".into(),
+            constant: None,
+            offset: start as u64,
+            length: (self.0.len() - start) as u64,
+            crc32: crc32fast::hash(&self.0[start..]),
+        }
+    }
+    fn put_u8(&mut self, r: &TiledRaster<u8>) -> ChunkRef {
+        if let Some(v) = r.constant_value() {
+            return ChunkRef { kind: "u8".into(), constant: Some(v as f64), offset: 0, length: 0, crc32: 0 };
+        }
+        let start = self.0.len();
+        self.0.extend(r.to_vec());
+        ChunkRef {
+            kind: "u8".into(),
+            constant: None,
+            offset: start as u64,
+            length: (self.0.len() - start) as u64,
+            crc32: crc32fast::hash(&self.0[start..]),
+        }
+    }
+}
+
+pub fn encode_document(doc: &Document) -> Vec<u8> {
+    let s = doc.spec;
+    let mut blob = Blob(Vec::new());
+    let base = blob.put_f32(&doc.base);
+    let layers = doc
+        .layers
+        .iter()
+        .map(|l| LayerEntry {
+            id: l.id,
+            name: l.name.clone(),
+            visible: l.visible,
+            opacity: l.opacity,
+            mode: l.mode,
+            source: l.source.clone(),
+            delta: blob.put_f32(&l.delta),
+            mask: l.mask.as_ref().map(|m| blob.put_f32(m)),
+        })
+        .collect();
+    let protect = blob.put_f32(&doc.protect);
+    let selection = blob.put_f32(&doc.selection);
+    let material_paint = blob.put_u8(&doc.material_paint);
+    let manifest = Manifest {
+        format: FORMAT_NAME.into(),
+        format_version: VERSION,
+        generator: concat!("Astraeus Terrain Studio ", env!("CARGO_PKG_VERSION")).into(),
+        terrain: Terrain {
+            columns: s.columns,
+            rows: s.rows,
+            spacing_studs: s.spacing,
+            origin_studs: s.origin,
+            height_units: "studs".into(),
+            sample_convention: "cell-centre".into(),
+            axes: ["columns +X".into(), "rows +Z".into(), "up +Y".into()],
+            raster_order: ORDER.into(),
+        },
+        base,
+        layers,
+        active_layer: doc.active_layer,
+        protect,
+        selection,
+        selection_active: doc.selection_active,
+        material_paint,
+        material_rules: doc.material_rules.clone(),
+        default_material: doc.default_material,
+        splines: doc.splines.clone(),
+        meshes: doc.meshes.clone(),
+        water_level: doc.water_level,
+        next_id: doc.next_id,
+    };
+    let json = serde_json::to_vec_pretty(&manifest).expect("manifest serialises");
+    let mut out = Vec::with_capacity(32 + json.len() + blob.0.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&crc32fast::hash(&json).to_le_bytes());
+    out.extend_from_slice(&blob.0);
+    out
+}
+
+fn bad(m: impl Into<String>) -> ProjectError {
+    ProjectError::Corrupt(m.into())
+}
+
+/// Reads either container version. Version 1 is migrated.
+pub fn decode_document(bytes: &[u8]) -> Result<(Document, u32), ProjectError> {
+    if bytes.len() < 24 || &bytes[..16] != MAGIC {
+        return Err(bad("missing Astraeus project header"));
+    }
+    let version = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    match version {
+        1 => {
+            let h = format::decode_project(bytes)?;
+            Ok((Document::from_base(&h), 1))
+        }
+        2 => decode_v2(bytes).map(|d| (d, 2)),
+        v => Err(ProjectError::UnsupportedVersion(v)),
+    }
+}
+
+fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
+    let mlen = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    if mlen > MAX_MANIFEST {
+        return Err(bad("manifest length is implausible"));
+    }
+    let end = 24usize.checked_add(mlen).ok_or_else(|| bad("bad manifest length"))?;
+    if bytes.len() < end + 4 {
+        return Err(bad("file is truncated"));
+    }
+    let json = &bytes[24..end];
+    if crc32fast::hash(json) != u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) {
+        return Err(bad("manifest checksum mismatch"));
+    }
+    let blob = &bytes[end + 4..];
+    let m: Manifest = serde_json::from_slice(json).map_err(|e| bad(format!("manifest: {e}")))?;
+    if m.format != FORMAT_NAME || m.format_version != VERSION {
+        return Err(bad("manifest format identifier mismatch"));
+    }
+    let t = &m.terrain;
+    if t.height_units != "studs" || t.sample_convention != "cell-centre" || t.raster_order != ORDER {
+        return Err(bad("unsupported units, sample convention or raster order"));
+    }
+    let spec = TerrainSpec { columns: t.columns, rows: t.rows, spacing: t.spacing_studs, origin: t.origin_studs };
+    spec.validate().map_err(ProjectError::Invalid)?;
+    if m.layers.len() > MAX_LAYERS {
+        return Err(bad(format!("more than {MAX_LAYERS} layers")));
+    }
+    let n = spec.sample_count();
+    let mut furthest = 0u64;
+    let mut f32r = |c: &ChunkRef, what: &str, finite_heights: bool| -> Result<TiledRaster<f32>, ProjectError> {
+        if c.kind != "f32" {
+            return Err(bad(format!("{what}: expected f32 raster")));
+        }
+        if let Some(v) = c.constant {
+            let v = v as f32;
+            if !v.is_finite() {
+                return Err(bad(format!("{what}: non-finite constant")));
+            }
+            return Ok(TiledRaster::new(spec.columns, spec.rows, v));
+        }
+        let data = chunk(blob, c, n as u64 * 4, what)?;
+        furthest = furthest.max(c.offset + c.length);
+        let vals: Vec<f32> = data.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        for (k, v) in vals.iter().enumerate() {
+            if finite_heights {
+                check_height(k, *v).map_err(ProjectError::Invalid)?;
+            } else if !v.is_finite() {
+                return Err(bad(format!("{what}: non-finite value at sample {k}")));
+            }
+        }
+        Ok(TiledRaster::from_slice(spec.columns, spec.rows, &vals))
+    };
+    let base = f32r(&m.base, "base", true)?;
+    let mut layers = Vec::with_capacity(m.layers.len());
+    for l in &m.layers {
+        if !(l.opacity.is_finite() && (0.0..=1.0).contains(&l.opacity)) {
+            return Err(bad(format!("layer '{}' has invalid opacity", l.name)));
+        }
+        layers.push(Layer {
+            id: l.id,
+            name: l.name.clone(),
+            visible: l.visible,
+            opacity: l.opacity,
+            mode: l.mode,
+            delta: f32r(&l.delta, "layer delta", true)?,
+            mask: match &l.mask {
+                Some(c) => Some(f32r(c, "layer mask", false)?),
+                None => None,
+            },
+            source: l.source.clone(),
+        });
+    }
+    let protect = f32r(&m.protect, "protection mask", false)?;
+    let selection = f32r(&m.selection, "selection", false)?;
+    let material_paint = {
+        let c = &m.material_paint;
+        if c.kind != "u8" {
+            return Err(bad("material raster: expected u8"));
+        }
+        match c.constant {
+            Some(v) => TiledRaster::new(spec.columns, spec.rows, v as u8),
+            None => {
+                let data = chunk(blob, c, n as u64, "material raster")?;
+                furthest = furthest.max(c.offset + c.length);
+                if data.iter().any(|v| *v != astraeus_core::material::NO_OVERRIDE && Material::from_index(*v).is_none()) {
+                    return Err(bad("material raster holds unknown material indices"));
+                }
+                TiledRaster::from_slice(spec.columns, spec.rows, data)
+            }
+        }
+    };
+    if furthest != blob.len() as u64 {
+        return Err(bad("unexpected trailing or missing data"));
+    }
+    let mut ids: Vec<u64> = layers.iter().map(|l| l.id).chain(m.splines.iter().map(|s| s.id)).chain(m.meshes.iter().map(|o| o.id)).collect();
+    ids.sort();
+    if ids.windows(2).any(|w| w[0] == w[1]) || ids.last().is_some_and(|&mx| mx >= m.next_id) {
+        return Err(bad("object identifiers are inconsistent"));
+    }
+    for s in &m.splines {
+        s.validate().map_err(|e| bad(format!("spline '{}': {e}", s.name)))?;
+    }
+    for o in &m.meshes {
+        if o.position.iter().chain(&o.rotation_deg).chain(&o.scale).any(|v| !v.is_finite()) {
+            return Err(bad(format!("mesh '{}' has a non-finite transform", o.name)));
+        }
+    }
+    if m.water_level.is_some_and(|w| !w.is_finite()) {
+        return Err(bad("water level is not finite"));
+    }
+    let active_layer = if layers.iter().any(|l| l.id == m.active_layer) { m.active_layer } else { layers.last().map_or(0, |l| l.id) };
+    Ok(Document {
+        spec,
+        base,
+        layers,
+        active_layer,
+        splines: m.splines,
+        protect,
+        selection,
+        selection_active: m.selection_active,
+        material_paint,
+        material_rules: m.material_rules,
+        default_material: m.default_material,
+        meshes: m.meshes,
+        water_level: m.water_level,
+        next_id: m.next_id,
+    })
+}
+
+fn chunk<'a>(blob: &'a [u8], c: &ChunkRef, expected: u64, what: &str) -> Result<&'a [u8], ProjectError> {
+    if c.length != expected {
+        return Err(bad(format!("{what}: length does not match dimensions")));
+    }
+    let end = c.offset.checked_add(c.length).ok_or_else(|| bad("chunk range overflow"))?;
+    if end > blob.len() as u64 {
+        return Err(bad(format!("{what}: data is truncated")));
+    }
+    let data = &blob[c.offset as usize..end as usize];
+    if crc32fast::hash(data) != c.crc32 {
+        return Err(bad(format!("{what}: checksum mismatch")));
+    }
+    Ok(data)
+}
+
+pub fn load_document(path: &Path) -> Result<(Document, u32), ProjectError> {
+    let len = std::fs::metadata(path)?.len();
+    let cap = MAX_MANIFEST as u64 + 64 + MAX_SAMPLES_PER_AXIS as u64 * MAX_SAMPLES_PER_AXIS as u64 * 4 * (MAX_LAYERS as u64 * 2 + 4);
+    if len > cap {
+        return Err(bad("file is larger than any valid project"));
+    }
+    decode_document(&std::fs::read(path)?)
+}
+
+/// Safe save: temporary sibling, re-read and fully decoded, then renamed over `path`.
+pub fn save_document(path: &Path, doc: &Document) -> Result<(), ProjectError> {
+    let bytes = encode_document(doc);
+    save_bytes_atomically(path, &bytes, |b| decode_document(b).map(|_| ()))
+}
+
+/// Base heights as a contiguous heightfield (used by migrations and tests).
+pub fn base_heights(doc: &Document) -> Heightfield {
+    Heightfield::from_raw(doc.spec, doc.base.to_vec()).expect("document base is valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astraeus_core::document::LayerSource;
+    use astraeus_core::heightfield::asymmetric_fixture;
+    use astraeus_core::spline::{ControlPoint, SplineKind};
+    use astraeus_core::{BrushSettings, DabOp, Rect, Stroke, StrokeKind};
+
+    fn rich_doc() -> Document {
+        let mut d = Document::from_base(&asymmetric_fixture(TerrainSpec::from_footprint(256.0, 192.0, 4.0).unwrap()).unwrap());
+        let mut c = d.composite();
+        let layer = d.active_layer;
+        let mut st = Stroke::begin(&d, StrokeKind::Height { op: DabOp::Raise { sign: 1.0 }, layer }, BrushSettings::default(), 0.0, 0.0, 0.0).unwrap();
+        st.add_sample(&mut d, &mut c, 40.0, 10.0, 0.5, &[]);
+        let id = d.add_layer("Second", LayerSource::Sculpt, Some(layer));
+        let l = d.layer_mut(id).unwrap();
+        l.opacity = 0.37;
+        l.mask = Some(TiledRaster::new(64, 48, 0.25));
+        l.delta.set(3, 4, 1.0 / 3.0);
+        d.protect.update_rect(Rect { x0: 0, y0: 0, x1: 10, y1: 10 }, |_, _, v| *v = 0.75);
+        d.selection_active = true;
+        d.selection.set(20, 20, 1.0);
+        d.material_paint.set(5, 6, Material::Snow.index());
+        d.material_rules.push(MaterialRule { min_slope_deg: 30.0, ..MaterialRule::new(Material::Rock) });
+        let sid = d.alloc_id();
+        d.splines.push(Spline {
+            id: sid,
+            name: "Road".into(),
+            kind: SplineKind::default_road(),
+            points: vec![ControlPoint { x: -50.0, z: 0.0, y: 20.0 }, ControlPoint { x: 50.0, z: 10.0, y: 25.0 }],
+            enabled: true,
+        });
+        let mid = d.alloc_id();
+        d.meshes.push(MeshObject {
+            id: mid,
+            name: "Rock".into(),
+            path: "C:/models/rock.obj".into(),
+            position: [1.0, 2.0, 3.0],
+            rotation_deg: [0.0, 45.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            visible: true,
+        });
+        d.water_level = Some(12.5);
+        d
+    }
+
+    fn bits(d: &Document) -> Vec<u32> {
+        d.composite().heights().iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn v2_round_trip_preserves_everything() {
+        let d = rich_doc();
+        let (e, v) = decode_document(&encode_document(&d)).ok().unwrap();
+        assert_eq!(v, 2);
+        assert_eq!(bits(&d), bits(&e));
+        assert_eq!(d.base.to_vec(), e.base.to_vec());
+        assert_eq!(d.layers.len(), e.layers.len());
+        for (a, b) in d.layers.iter().zip(&e.layers) {
+            assert_eq!((a.id, &a.name, a.visible, a.opacity, a.mode), (b.id, &b.name, b.visible, b.opacity, b.mode));
+            assert_eq!(a.delta.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.delta.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            assert_eq!(a.mask.as_ref().map(|m| m.to_vec()), b.mask.as_ref().map(|m| m.to_vec()));
+        }
+        assert_eq!(d.protect.to_vec(), e.protect.to_vec());
+        assert_eq!(d.selection.to_vec(), e.selection.to_vec());
+        assert_eq!(d.material_paint.to_vec(), e.material_paint.to_vec());
+        assert_eq!(d.material_rules, e.material_rules);
+        assert_eq!(d.splines, e.splines);
+        assert_eq!(d.meshes, e.meshes);
+        assert_eq!((d.water_level, d.selection_active, d.active_layer, d.next_id), (e.water_level, e.selection_active, e.active_layer, e.next_id));
+    }
+
+    #[test]
+    fn v1_files_migrate() {
+        let h = asymmetric_fixture(TerrainSpec::from_footprint(64.0, 32.0, 4.0).unwrap()).unwrap();
+        let (d, v) = decode_document(&format::encode_project(&h)).ok().unwrap();
+        assert_eq!(v, 1);
+        assert_eq!(d.composite().heights(), h.heights());
+        assert_eq!(d.layers.len(), 1);
+    }
+
+    #[test]
+    fn v2_rejects_corruption() {
+        let good = encode_document(&rich_doc());
+        let mlen = u32::from_le_bytes(good[20..24].try_into().unwrap()) as usize;
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("truncated", good[..good.len() - 3].to_vec()),
+            ("trailing", [good.clone(), vec![1]].concat()),
+            ("header only", good[..30].to_vec()),
+        ];
+        for (name, at) in [("manifest", 60usize), ("manifest crc", 24 + mlen), ("blob", good.len() - 9), ("blob start", 28 + mlen)] {
+            let mut b = good.clone();
+            b[at] ^= 0x22;
+            cases.push((name, b));
+        }
+        let mut v3 = good.clone();
+        v3[16] = 3;
+        cases.push(("future version", v3));
+        for (name, b) in cases {
+            assert!(decode_document(&b).is_err(), "{name} accepted");
+        }
+    }
+
+    #[test]
+    fn failed_v2_save_keeps_previous() {
+        let dir = std::env::temp_dir().join(format!("astraeus-v2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("keep.astraeus");
+        let d = rich_doc();
+        save_document(&p, &d).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let mut bad_bytes = encode_document(&d);
+        let n = bad_bytes.len();
+        bad_bytes[n - 2] ^= 1;
+        assert!(save_bytes_atomically(&p, &bad_bytes, |b| decode_document(b).map(|_| ())).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        let (e, _) = load_document(&p).ok().unwrap();
+        assert_eq!(bits(&e), bits(&d));
+    }
+}

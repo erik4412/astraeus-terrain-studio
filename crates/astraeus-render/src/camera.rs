@@ -48,13 +48,14 @@ impl Camera {
     fn half_height(&self) -> f32 {
         self.distance * (self.fov_y * 0.5).tan()
     }
+    /// Reversed-Z projection (near = 1, far = 0) with an infinite far plane in perspective.
     pub fn proj(&self, aspect: f32) -> Mat4 {
-        let far = self.distance * 20.0 + 50_000.0;
         if self.ortho {
             let hh = self.half_height();
-            directx::orthographic(-hh * aspect, hh * aspect, -hh, hh, -far, far)
+            let far = self.distance * 20.0 + 50_000.0;
+            directx::orthographic(-hh * aspect, hh * aspect, -hh, hh, far, -far)
         } else {
-            directx::perspective(self.fov_y, aspect, (self.distance * 0.002).max(0.05), far)
+            directx::perspective_infinite_reverse(self.fov_y, aspect, (self.distance * 0.001).max(0.02))
         }
     }
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
@@ -108,6 +109,32 @@ impl Camera {
         self.yaw = 0.0;
         self.pitch = MAX_PITCH;
     }
+
+    /// Looking toward -Z (from the +Z side), +X to the right.
+    pub fn front(&mut self) {
+        self.yaw = 0.0;
+        self.pitch = 0.0;
+    }
+
+    /// Looking toward -X (from the +X side), -Z to the right.
+    pub fn side(&mut self) {
+        self.yaw = std::f32::consts::FRAC_PI_2;
+        self.pitch = 0.0;
+    }
+
+    fn basis(&self) -> glam::Mat3 {
+        glam::Mat3::from_cols(self.right(), self.up(), self.forward())
+    }
+
+    /// Orbits by screen deltas around `pivot`, keeping the pivot at the same screen position.
+    pub fn orbit_about(&mut self, pivot: Vec3, dx: f32, dy: f32) {
+        let eye = self.eye();
+        let old = self.basis();
+        self.orbit(dx, dy);
+        let rot = self.basis() * old.transpose();
+        let new_eye = pivot + rot * (eye - pivot);
+        self.target = new_eye + self.forward() * self.distance;
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +150,27 @@ mod tests {
             c.zoom_about(pivot, 0.7);
             let after = c.view_proj(1.6).project_point3(pivot);
             assert!((before.truncate() - after.truncate()).length() < 1e-4, "ortho={ortho}");
+        }
+    }
+
+    #[test]
+    fn orbit_about_keeps_pivot_fixed() {
+        let mut c = Camera::default();
+        let pivot = Vec3::new(300.0, 40.0, -120.0);
+        let before = c.view_proj(1.5).project_point3(pivot);
+        c.orbit_about(pivot, 37.0, -12.0);
+        let after = c.view_proj(1.5).project_point3(pivot);
+        assert!((before.truncate() - after.truncate()).length() < 1e-3, "{before} {after}");
+    }
+
+    #[test]
+    fn reversed_depth_orders_near_over_far() {
+        for ortho in [false, true] {
+            let c = Camera { ortho, ..Default::default() };
+            let vp = c.view_proj(1.0);
+            let near = vp.project_point3(c.eye() + c.forward() * 10.0).z;
+            let far = vp.project_point3(c.eye() + c.forward() * 5000.0).z;
+            assert!(near > far, "ortho={ortho}: {near} {far}");
         }
     }
 

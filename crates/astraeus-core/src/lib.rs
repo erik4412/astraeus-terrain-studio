@@ -1,19 +1,25 @@
-//! Astraeus terrain core: authoritative height data, brushes, strokes, history
-//! and dirty regions. No window, UI or GPU dependencies.
-//!
-//! Extension boundaries (future, not implemented):
-//! - Layers and masks: a compositor that owns several rasters and produces the
-//!   [`Heightfield`]; commands keep reducing to [`history::Edit`].
-//! - Splines, stamps, erosion and AI: commands that produce an `Edit` (or a
-//!   layer) so every result is inspectable and undoable.
-//! - Materials: a parallel raster with the same [`TerrainSpec`].
+//! Astraeus terrain core: authoritative height data, the layered document,
+//! brushes, strokes, splines, masks, materials, procedural operations and
+//! history. No window, UI or GPU dependencies.
 
 pub mod brush;
+pub mod document;
+pub mod erosion;
 pub mod heightfield;
 pub mod history;
+pub mod material;
+pub mod noise;
+pub mod ops;
+pub mod spline;
+pub mod stamp;
 pub mod stroke;
+pub mod tiles;
 
 pub use brush::{BrushSettings, DabOp, Falloff, FlattenTarget, Tool};
+pub use document::{BlendMode, Document, EditError, Layer, LayerSource, MaskCombine, MeshObject};
 pub use heightfield::{Heightfield, Rect, TerrainError, TerrainSpec};
-pub use history::{Edit, History};
-pub use stroke::Stroke;
+pub use history::History;
+pub use material::{Material, MaterialRule, RuleMask};
+pub use spline::{ControlPoint, Spline, SplineKind};
+pub use stroke::{PaintTarget, Stroke, StrokeKind};
+pub use tiles::TiledRaster;

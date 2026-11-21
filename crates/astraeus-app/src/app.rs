@@ -1,222 +1,1171 @@
-//! Editor application: state, input routing, panels and dialogs.
+//! Editor state, document synchronisation, commands and the frame loop.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::time::Instant;
 
+use astraeus_core::document::{LayerSource, MaskCombine};
 use astraeus_core::heightfield::asymmetric_fixture;
-use astraeus_core::{BrushSettings, DabOp, Falloff, FlattenTarget, Heightfield, History, Rect, Stroke, TerrainSpec, Tool};
-use astraeus_project::{ExportReport, ExportSettings, analyze_export, export_heightmap, load_project, save_project};
-use astraeus_render::{BrushVisual, Camera, HeightBounds, ViewOptions, ViewportRenderer, pick};
-use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Sense, Stroke as UiStroke, pos2, vec2};
+use astraeus_core::material::Material;
+use astraeus_core::ops::{OpInput, OperationSpec, Scope};
+use astraeus_core::stamp::Stamp;
+use astraeus_core::{BrushSettings, Document, Heightfield, History, Rect, TerrainSpec, Tool};
+use astraeus_project::obj::MeshData;
+use astraeus_project::{ExportSettings, load_document, save_document};
+use astraeus_render::{ColorMode, HeightBounds, ViewOptions, ViewportRenderer};
+use eframe::egui;
 use glam::Vec3;
 
-use crate::interaction::{Action, Controller, Mode, PointerFrame};
+use crate::dialogs::Dialogs;
+use crate::interaction::{Controller, PointerFrame};
+use crate::jobs::{self, Jobs, Kind, OpPurpose, Outcome};
 use crate::script::Script;
+use crate::settings::Settings;
 use crate::stats::Stats;
 use crate::theme;
+use crate::tools::ToolId;
+use crate::viewport::ActiveOp;
 
-const HISTORY_LIMIT: usize = 200;
-
-pub enum Job {
-    Saved { path: PathBuf, state_id: u64, result: Result<(), String> },
-    Opened { path: PathBuf, result: Result<Heightfield, String> },
-    Exported { path: PathBuf, result: Result<ExportReport, String> },
-    Cancelled,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Pending {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
     New,
     Open,
+    OpenPath(PathBuf),
+    Save,
+    SaveAs,
+    Export,
+    ImportMesh,
+    LoadStamp,
+    Settings,
+    Shortcuts,
+    Palette,
     Quit,
+    Undo,
+    Redo,
+    Tool(ToolId),
+    FrameAll,
+    FrameSelection,
+    ViewTop,
+    ViewFront,
+    ViewSide,
+    ToggleOrtho,
+    ToggleGrid,
+    ToggleWire,
+    ToggleContours,
+    ToggleWater,
+    ToggleRobloxPreview,
+    ColorMode(ColorMode),
+    AddLayer,
+    DuplicateLayer,
+    DeleteLayer,
+    MergeDown,
+    BakeLayers,
+    AddLayerMask,
+    RemoveLayerMask,
+    SelectAll,
+    SelectNone,
+    InvertSelection,
+    ClearProtection,
+    InvertProtection,
+    ProtectSelection,
+    Noise,
+    Thermal,
+    Hydraulic,
+    DeleteSelected,
+    RadiusDown,
+    RadiusUp,
+    StrengthDown,
+    StrengthUp,
+    RotateStamp(f32),
+    SampleMaterial,
+    ApplyRamp,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Content {
-    Flat,
-    Fixture,
+pub struct CommandInfo {
+    pub cmd: Command,
+    pub label: &'static str,
+    pub shortcut: Option<egui::KeyboardShortcut>,
 }
 
-struct NewForm {
-    width: f32,
-    length: f32,
-    spacing: f32,
-    elevation: f32,
-    content: Content,
+pub fn commands() -> Vec<CommandInfo> {
+    use egui::{Key, KeyboardShortcut as K, Modifiers as M};
+    let c = M::COMMAND;
+    let cs = M::COMMAND | M::SHIFT;
+    let n = M::NONE;
+    let a = M::ALT;
+    let i = |cmd, label, shortcut| CommandInfo { cmd, label, shortcut };
+    let mut v = vec![
+        i(Command::Palette, "Command palette", Some(K::new(c, Key::K))),
+        i(Command::New, "New terrain…", Some(K::new(c, Key::N))),
+        i(Command::Open, "Open project…", Some(K::new(c, Key::O))),
+        i(Command::SaveAs, "Save as…", Some(K::new(cs, Key::S))),
+        i(Command::Save, "Save", Some(K::new(c, Key::S))),
+        i(Command::Export, "Export for Roblox…", Some(K::new(c, Key::E))),
+        i(Command::ImportMesh, "Import mesh (OBJ)…", Some(K::new(c, Key::I))),
+        i(Command::LoadStamp, "Load stamp image (PNG)…", None),
+        i(Command::Settings, "Settings…", Some(K::new(c, Key::Comma))),
+        i(Command::Shortcuts, "Keyboard shortcuts", Some(K::new(n, Key::F1))),
+        i(Command::Redo, "Redo", Some(K::new(cs, Key::Z))),
+        i(Command::Redo, "Redo", Some(K::new(c, Key::Y))),
+        i(Command::Undo, "Undo", Some(K::new(c, Key::Z))),
+        i(Command::FrameSelection, "Frame selection", Some(K::new(M::SHIFT, Key::F))),
+        i(Command::FrameAll, "Frame terrain", Some(K::new(n, Key::F))),
+        i(Command::ViewTop, "View: top", Some(K::new(n, Key::T))),
+        i(Command::ViewFront, "View: front", Some(K::new(n, Key::H))),
+        i(Command::ViewSide, "View: side", Some(K::new(n, Key::J))),
+        i(Command::ToggleOrtho, "Toggle orthographic", Some(K::new(n, Key::O))),
+        i(Command::ToggleGrid, "Toggle ground grid", Some(K::new(n, Key::G))),
+        i(Command::ToggleWire, "Toggle wireframe", Some(K::new(n, Key::W))),
+        i(Command::ToggleContours, "Toggle contour lines", Some(K::new(n, Key::L))),
+        i(Command::ToggleWater, "Toggle water preview", None),
+        i(Command::ToggleRobloxPreview, "Toggle Roblox-resolution preview", Some(K::new(n, Key::U))),
+        i(Command::ColorMode(ColorMode::Clay), "Shading: shaded", Some(K::new(a, Key::Num1))),
+        i(Command::ColorMode(ColorMode::Elevation), "Shading: elevation", Some(K::new(a, Key::Num2))),
+        i(Command::ColorMode(ColorMode::Slope), "Shading: slope", Some(K::new(a, Key::Num3))),
+        i(Command::ColorMode(ColorMode::Material), "Shading: material", Some(K::new(a, Key::Num4))),
+        i(Command::AddLayer, "Layer: add", Some(K::new(cs, Key::N))),
+        i(Command::DuplicateLayer, "Layer: duplicate", Some(K::new(cs, Key::D))),
+        i(Command::DeleteLayer, "Layer: delete", None),
+        i(Command::MergeDown, "Layer: merge down", Some(K::new(cs, Key::M))),
+        i(Command::BakeLayers, "Layers: bake all into base", None),
+        i(Command::AddLayerMask, "Layer: add mask", None),
+        i(Command::RemoveLayerMask, "Layer: remove mask", None),
+        i(Command::SelectAll, "Select all", Some(K::new(c, Key::A))),
+        i(Command::SelectNone, "Deselect", Some(K::new(c, Key::D))),
+        i(Command::InvertSelection, "Invert selection", Some(K::new(cs, Key::I))),
+        i(Command::ProtectSelection, "Protect selection", None),
+        i(Command::ClearProtection, "Clear protection", None),
+        i(Command::InvertProtection, "Invert protection", None),
+        i(Command::Noise, "Procedural noise…", None),
+        i(Command::Thermal, "Thermal erosion…", None),
+        i(Command::Hydraulic, "Hydraulic erosion…", None),
+        i(Command::DeleteSelected, "Delete selected point / spline / object", Some(K::new(n, Key::Delete))),
+        i(Command::RadiusDown, "Brush radius smaller", Some(K::new(n, Key::OpenBracket))),
+        i(Command::RadiusUp, "Brush radius larger", Some(K::new(n, Key::CloseBracket))),
+        i(Command::StrengthDown, "Brush strength lower", Some(K::new(n, Key::Minus))),
+        i(Command::StrengthUp, "Brush strength higher", Some(K::new(n, Key::Equals))),
+        i(Command::RotateStamp(-15.0), "Stamp: rotate -15°", Some(K::new(n, Key::Comma))),
+        i(Command::RotateStamp(15.0), "Stamp: rotate +15°", Some(K::new(n, Key::Period))),
+        i(Command::SampleMaterial, "Sample material under cursor", Some(K::new(n, Key::I))),
+        i(Command::ApplyRamp, "Apply ramp / finish spline point", Some(K::new(n, Key::Enter))),
+        i(Command::Quit, "Quit", None),
+    ];
+    for t in crate::tools::ALL {
+        v.push(i(Command::Tool(t), t.label(), Some(K::new(n, t.key()))));
+    }
+    v
 }
 
-struct ExportForm {
-    settings: ExportSettings,
-    cache: Option<(ExportSettings, u64, Result<ExportReport, String>)>,
+pub struct MeshAsset {
+    pub data: Option<MeshData>,
+    pub error: Option<String>,
 }
 
-pub struct ActiveStroke {
-    pub stroke: Stroke,
-    last_pos: Option<[f32; 2]>,
-    last_xz: Option<(f32, f32)>,
+pub struct ProcPreview {
+    pub layer: u64,
+    pub spec: OperationSpec,
 }
 
 pub struct EditorApp {
-    pub(crate) rs: egui_wgpu::RenderState,
-    pub(crate) field: Heightfield,
-    pub(crate) history: History,
-    bounds: HeightBounds,
-    renderer: ViewportRenderer,
-    texture: Option<egui::TextureId>,
-    pub(crate) camera: Camera,
-    pub(crate) view: ViewOptions,
-    pub(crate) tool: Tool,
-    pub(crate) brush: BrushSettings,
-    pub(crate) stroke: Option<ActiveStroke>,
-    pending_begin: Option<(bool, bool)>,
-    controller: Controller,
-    hover: Option<Vec3>,
-    viewport: egui::Rect,
-    frame_pending: bool,
-    dirty: Option<Rect>,
-    project_path: Option<PathBuf>,
-    saved_state: u64,
-    jobs_tx: mpsc::Sender<Job>,
-    jobs_rx: mpsc::Receiver<Job>,
-    job_running: Option<&'static str>,
-    new_form: Option<NewForm>,
-    export_form: Option<ExportForm>,
-    confirm: Option<Pending>,
-    allow_close: bool,
-    error: Option<(String, String)>,
-    toast: Option<(String, f64)>,
-    left_open: bool,
-    right_open: bool,
-    pub(crate) stats: Stats,
-    pub(crate) script: Option<Script>,
-    ctx: Option<egui::Context>,
-    status_pf: PointerFrame,
+    pub rs: egui_wgpu::RenderState,
+    pub doc: Document,
+    pub history: History,
+    pub comp: Heightfield,
+    pub mats: Vec<u8>,
+    pub bounds: HeightBounds,
+    pub polylines: Vec<(u64, Vec<[f32; 3]>)>,
+    pub renderer: ViewportRenderer,
+    pub texture: Option<egui::TextureId>,
+    pub camera: astraeus_render::Camera,
+    pub view: ViewOptions,
+    pub roblox_preview: bool,
+    pub tool: ToolId,
+    pub brush: BrushSettings,
+    pub paint_material: Material,
+    pub mask_to_layer: bool,
+    pub mask_opacity: f32,
+    pub selection_feather: f32,
+    pub stamps: Vec<Stamp>,
+    pub stamp_index: usize,
+    pub stamp_rotation: f32,
+    pub stamp_intensity: f32,
+    pub ramp: crate::viewport::RampState,
+    pub selected_spline: Option<u64>,
+    pub selected_point: Option<usize>,
+    pub spline_follow_terrain: bool,
+    pub selected_mesh: Option<u64>,
+    pub mesh_snap: bool,
+    pub mesh_assets: HashMap<String, MeshAsset>,
+    pub op: ActiveOp,
+    pub controller: Controller,
+    pub hover: Option<Vec3>,
+    pub viewport: egui::Rect,
+    pub frame_pending: bool,
+    pub dirty: Option<Rect>,
+    pub masks_dirty: Option<Rect>,
+    pub project_path: Option<PathBuf>,
+    pub saved_state: u64,
+    pub jobs: Jobs,
+    pub dialogs: Dialogs,
+    pub settings: Settings,
+    pub stats: Stats,
+    pub script: Option<Script>,
+    pub pending: Vec<Command>,
+    pub live_edit: Option<String>,
+    pub status: Option<(String, bool, f64)>,
+    pub allow_close: bool,
+    pub preview: Option<ProcPreview>,
+    pub last_autosave: Instant,
+    pub autosaved_state: u64,
+    pub status_pf: PointerFrame,
+    pub ctx: egui::Context,
+    pub pressure: f32,
+}
+
+pub fn default_terrain() -> Heightfield {
+    Heightfield::flat(TerrainSpec::from_footprint(1024.0, 1024.0, 4.0).expect("valid"), 0.0).expect("valid")
 }
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, script: Option<Script>, open: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "astraeus-settings")).unwrap_or_default();
+        let settings = settings.sanitized();
+        cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let rs = cc.wgpu_render_state.clone().expect("eframe was started with the wgpu renderer");
-        let spec = TerrainSpec::from_footprint(1024.0, 1024.0, 4.0).expect("default terrain is valid");
-        let field = Heightfield::flat(spec, 0.0).expect("default terrain is valid");
-        let renderer = ViewportRenderer::new(&rs.device, &rs.queue, &field);
-        let (jobs_tx, jobs_rx) = mpsc::channel();
+        let doc = Document::from_base(&default_terrain());
+        let comp = doc.composite();
+        let renderer = ViewportRenderer::new(&rs.device, &rs.queue, &comp);
         let stats = Stats::new(&rs.adapter.get_info());
+        let mut controller = Controller::default();
+        controller.scheme = settings.nav;
+        controller.zoom_speed = settings.zoom_speed;
+        controller.invert_zoom = settings.invert_zoom;
         let mut app = Self {
             rs,
-            bounds: HeightBounds::of(&field),
-            field,
-            history: History::new(HISTORY_LIMIT),
+            history: History::new(doc.clone(), settings.undo_budget_mb as usize * (1 << 20)),
+            bounds: HeightBounds::of(&comp),
+            mats: vec![],
+            comp,
+            doc,
+            polylines: vec![],
             renderer,
             texture: None,
-            camera: Camera::default(),
-            view: ViewOptions { wireframe: false, elevation_colors: false, grid: true },
-            tool: Tool::RaiseLower,
+            camera: Default::default(),
+            view: ViewOptions {
+                color_mode: ColorMode::Clay,
+                wireframe: false,
+                contour_interval: 0.0,
+                grid: true,
+                show_protection: true,
+                show_selection: true,
+                show_layer_mask: false,
+                water: true,
+            },
+            roblox_preview: false,
+            tool: ToolId::Sculpt(Tool::RaiseLower),
             brush: BrushSettings::default(),
-            stroke: None,
-            pending_begin: None,
-            controller: Controller::default(),
+            paint_material: Material::Rock,
+            mask_to_layer: false,
+            mask_opacity: 1.0,
+            selection_feather: 16.0,
+            stamps: Stamp::builtins(),
+            stamp_index: 0,
+            stamp_rotation: 0.0,
+            stamp_intensity: 40.0,
+            ramp: Default::default(),
+            selected_spline: None,
+            selected_point: None,
+            spline_follow_terrain: false,
+            selected_mesh: None,
+            mesh_snap: true,
+            mesh_assets: HashMap::new(),
+            op: ActiveOp::None,
+            controller,
             hover: None,
             viewport: egui::Rect::NOTHING,
             frame_pending: true,
             dirty: None,
+            masks_dirty: None,
             project_path: None,
             saved_state: 0,
-            jobs_tx,
-            jobs_rx,
-            job_running: None,
-            new_form: None,
-            export_form: None,
-            confirm: None,
-            allow_close: false,
-            error: None,
-            toast: None,
-            left_open: true,
-            right_open: true,
+            jobs: Jobs::default(),
+            dialogs: Dialogs::default(),
+            settings,
             stats,
             script,
-            ctx: None,
+            pending: vec![],
+            live_edit: None,
+            status: None,
+            allow_close: false,
+            preview: None,
+            last_autosave: Instant::now(),
+            autosaved_state: 0,
             status_pf: PointerFrame::default(),
+            ctx: cc.egui_ctx.clone(),
+            pressure: 1.0,
         };
-        // A project passed on the command line (e.g. double-clicked) opens before the first frame.
+        app.refresh_all();
+        app.saved_state = app.history.state_id();
+        app.autosaved_state = app.saved_state;
         if let Some(path) = open {
-            match load_project(&path) {
-                Ok(f) => app.replace_terrain(f, Some(path)),
-                Err(e) => app.error = Some((format!("Could not open {}", path.display()), e.to_string())),
+            match load_document(&path) {
+                Ok((d, v)) => app.replace_document(d, Some(path), v),
+                Err(e) => app.dialogs.error = Some((format!("Could not open {}", path.display()), e.to_string())),
+            }
+        } else if app.script.is_none() {
+            let saves = jobs::autosaves();
+            if !saves.is_empty() {
+                app.dialogs.recovery = Some(saves);
             }
         }
         app
     }
 
-    fn is_dirty(&self) -> bool {
+    pub fn is_dirty(&self) -> bool {
         self.history.state_id() != self.saved_state
     }
 
-    pub(crate) fn replace_terrain(&mut self, field: Heightfield, path: Option<PathBuf>) {
-        self.cancel_stroke();
-        self.field = field;
-        self.history = History::new(HISTORY_LIMIT);
-        self.saved_state = self.history.state_id();
-        self.bounds = HeightBounds::of(&self.field);
-        self.renderer.set_terrain(&self.rs.device, &self.rs.queue, &self.field);
-        self.project_path = path;
-        self.frame_pending = true;
-        self.dirty = None;
+    pub fn notify(&mut self, msg: impl Into<String>, error: bool) {
+        let t = self.ctx.input(|i| i.time);
+        self.status = Some((msg.into(), error, t + if error { 6.0 } else { 3.5 }));
     }
 
-    pub(crate) fn fixture(spec: TerrainSpec) -> Heightfield {
-        asymmetric_fixture(spec).expect("fixture spec is valid")
+    // ---------- document <-> caches ----------
+
+    pub fn rebuild_polylines(&mut self) {
+        self.polylines = self.doc.splines.iter().map(|s| (s.id, s.polyline())).collect();
     }
 
-    fn mark_dirty(&mut self, r: Option<Rect>) {
-        if let Some(r) = r {
-            self.bounds.include(&self.field, r);
-            self.dirty = Some(self.dirty.map_or(r, |d| d.union(r)));
+    /// Re-evaluates the composite for `rect` and queues material, mask and GPU updates.
+    pub fn refresh(&mut self, rect: Rect) {
+        let full = self.doc.spec.full_rect();
+        let rect = rect.intersect(full);
+        if rect.is_empty() {
+            return;
+        }
+        self.doc.evaluate(rect, &mut self.comp, &self.polylines);
+        self.bounds.include(&self.comp, rect);
+        let grown = Rect { x0: rect.x0.saturating_sub(1), y0: rect.y0.saturating_sub(1), x1: (rect.x1 + 1).min(full.x1), y1: (rect.y1 + 1).min(full.y1) };
+        self.dirty = Some(self.dirty.map_or(grown, |d| d.union(grown)));
+        self.masks_dirty = Some(self.masks_dirty.map_or(grown, |d| d.union(grown)));
+    }
+
+    pub fn refresh_all(&mut self) {
+        self.rebuild_polylines();
+        self.comp = self.doc.composite();
+        self.bounds = HeightBounds::of(&self.comp);
+        let full = self.doc.spec.full_rect();
+        self.mats = vec![0; self.doc.spec.sample_count()];
+        self.dirty = Some(full);
+        self.masks_dirty = Some(full);
+    }
+
+    /// Pushes queued composite, material and mask changes to the GPU.
+    pub fn flush_gpu(&mut self) {
+        let t0 = Instant::now();
+        let cols = self.doc.spec.columns as usize;
+        if let Some(r) = self.dirty.take() {
+            let mut m = Vec::new();
+            self.doc.resolve_materials(&self.comp, r, &mut m);
+            let w = r.width() as usize;
+            for (k, v) in m.iter().enumerate() {
+                let (i, j) = (r.x0 as usize + k % w, r.y0 as usize + k / w);
+                self.mats[j * cols + i] = *v;
+            }
+            if self.roblox_preview {
+                let pv = self.roblox_preview_heights(r);
+                let mut tmp = Heightfield::flat(self.doc.spec, 0.0).expect("valid");
+                tmp.write_rect(r, &pv);
+                self.renderer.upload_heights(&self.rs.queue, &tmp, r);
+            } else {
+                self.renderer.upload_heights(&self.rs.queue, &self.comp, r);
+            }
+            self.renderer.upload_materials(&self.rs.queue, r, &m);
+            self.stats.upload_bytes += r.width() as u64 * r.height() as u64 * 5;
+        }
+        if let Some(r) = self.masks_dirty.take() {
+            let p = self.doc.protect.read_rect(r);
+            let s = if self.doc.selection_active { self.doc.selection.read_rect(r) } else { vec![0.0; p.len()] };
+            let lm = self.doc.layer(self.doc.active_layer).and_then(|l| l.mask.as_ref()).map(|m| m.read_rect(r));
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let mut rgba = Vec::with_capacity(p.len() * 4);
+            for k in 0..p.len() {
+                rgba.extend_from_slice(&[q(p[k]), q(s[k]), lm.as_ref().map_or(255, |m| q(m[k])), 0]);
+            }
+            self.renderer.upload_masks(&self.rs.queue, r, &rgba);
+        }
+        self.stats.upload_ms += t0.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    /// Approximation of Roblox's result: 4-stud horizontal resampling and 16-bit quantization over the data range.
+    pub fn roblox_preview_heights(&self, r: Rect) -> Vec<f32> {
+        let s = self.doc.spec;
+        let (lo, hi) = (self.bounds.lo, self.bounds.hi.max(self.bounds.lo + 1.0));
+        let step = (hi - lo) / 65535.0;
+        let c = &self.comp;
+        let mut out = Vec::with_capacity(r.width() as usize * r.height() as usize);
+        for j in r.y0..r.y1 {
+            for i in r.x0..r.x1 {
+                let (x, z) = s.sample_xz(i, j);
+                let cx = s.origin[0] + ((x - s.origin[0]) / 4.0).floor() * 4.0 + 2.0;
+                let cz = s.origin[2] + ((z - s.origin[2]) / 4.0).floor() * 4.0 + 2.0;
+                let (gx, gz) = s.world_to_grid(cx, cz);
+                let gx = gx.clamp(0.0, (s.columns - 1) as f32);
+                let gz = gz.clamp(0.0, (s.rows - 1) as f32);
+                let (i0, j0) = ((gx.floor() as u32).min(s.columns - 2), (gz.floor() as u32).min(s.rows - 2));
+                let (u, v) = (gx - i0 as f32, gz - j0 as f32);
+                let a = c.get(i0, j0) + (c.get(i0 + 1, j0) - c.get(i0, j0)) * u;
+                let b = c.get(i0, j0 + 1) + (c.get(i0 + 1, j0 + 1) - c.get(i0, j0 + 1)) * u;
+                let h = a + (b - a) * v;
+                out.push(lo + ((h - lo) / step).round().clamp(0.0, 65535.0) * step);
+            }
+        }
+        out
+    }
+
+    /// Records the current document as a new history state.
+    pub fn commit(&mut self, label: &str) {
+        self.history.push(label, self.doc.clone());
+    }
+
+    /// Applies a structural change, refreshes what changed and records it.
+    pub fn edit(&mut self, label: &str, f: impl FnOnce(&mut Document)) {
+        let before = self.doc.clone();
+        f(&mut self.doc);
+        self.after_change(&before);
+        self.commit(label);
+    }
+
+    /// Like `edit`, but committed when the interaction ends (sliders, typing).
+    pub fn live(&mut self, label: &str, f: impl FnOnce(&mut Document)) {
+        let before = self.doc.clone();
+        f(&mut self.doc);
+        self.after_change(&before);
+        if self.live_edit.is_none() {
+            self.live_edit = Some(label.to_owned());
         }
     }
 
-    fn toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), ctx.input(|i| i.time) + 3.0));
+    pub fn after_change(&mut self, before: &Document) {
+        let splines_changed = self.doc.splines != before.splines;
+        if splines_changed {
+            self.rebuild_polylines();
+        }
+        let mask_layer_changed = before.layer(before.active_layer).map(|l| l.mask.is_some())
+            != self.doc.layer(self.doc.active_layer).map(|l| l.mask.is_some());
+        if before.active_layer != self.doc.active_layer || before.selection_active != self.doc.selection_active || mask_layer_changed {
+            self.masks_dirty = Some(self.doc.spec.full_rect());
+        }
+        if let Some(r) = self.doc.changed_region(before) {
+            self.refresh(r);
+        }
+        if self.doc.layers.len() != before.layers.len() || splines_changed {
+            self.bounds = HeightBounds::of(&self.comp);
+        }
+    }
+
+    fn set_document_from_history(&mut self, doc: Document) {
+        let before = std::mem::replace(&mut self.doc, doc);
+        self.after_change(&before);
+        self.bounds = HeightBounds::of(&self.comp);
+        if self.selected_spline.is_some_and(|id| !self.doc.splines.iter().any(|s| s.id == id)) {
+            self.selected_spline = None;
+            self.selected_point = None;
+        }
+        if self.selected_mesh.is_some_and(|id| !self.doc.meshes.iter().any(|m| m.id == id)) {
+            self.selected_mesh = None;
+        }
+        self.load_mesh_assets();
+    }
+
+    pub fn undo(&mut self) {
+        if !self.op.is_none() || self.preview.is_some() {
+            return;
+        }
+        if let Some(d) = self.history.undo().cloned() {
+            self.set_document_from_history(d);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if !self.op.is_none() || self.preview.is_some() {
+            return;
+        }
+        if let Some(d) = self.history.redo().cloned() {
+            self.set_document_from_history(d);
+        }
+    }
+
+    pub fn replace_document(&mut self, doc: Document, path: Option<PathBuf>, version: u32) {
+        self.cancel_op();
+        self.discard_preview();
+        self.doc = doc;
+        self.history = History::new(self.doc.clone(), self.settings.undo_budget_mb as usize * (1 << 20));
+        self.saved_state = self.history.state_id();
+        self.autosaved_state = self.saved_state;
+        if self.comp.spec() != &self.doc.spec {
+            self.comp = Heightfield::flat(self.doc.spec, 0.0).expect("valid");
+            self.renderer.set_terrain(&self.rs.device, &self.rs.queue, &self.comp);
+        }
+        self.refresh_all();
+        self.frame_pending = true;
+        self.selected_spline = None;
+        self.selected_point = None;
+        self.selected_mesh = None;
+        self.ramp = Default::default();
+        if let Some(p) = &path {
+            self.settings.push_recent(&p.display().to_string());
+            if version == 1 {
+                self.notify(format!("Opened {} (prototype format; saving writes the current format)", p.display()), false);
+            }
+        }
+        self.project_path = path;
+        self.load_mesh_assets();
+    }
+
+    pub fn fixture(spec: TerrainSpec) -> Heightfield {
+        asymmetric_fixture(spec).expect("fixture spec is valid")
+    }
+
+    pub fn load_mesh_assets(&mut self) {
+        let paths: Vec<String> = self.doc.meshes.iter().map(|m| m.path.clone()).collect();
+        for p in paths {
+            if self.mesh_assets.contains_key(&p) {
+                continue;
+            }
+            self.mesh_assets.insert(p.clone(), MeshAsset { data: None, error: None });
+            let key = p.clone();
+            let ctx = self.ctx.clone();
+            self.jobs.spawn(&ctx, Kind::Mesh, format!("Loading {p}"), false, move |_| Outcome::MeshLoaded {
+                result: astraeus_project::obj::load_obj(std::path::Path::new(&key)),
+                key,
+            });
+        }
+    }
+
+    // ---------- operations in progress ----------
+
+    pub fn cancel_op(&mut self) {
+        match std::mem::replace(&mut self.op, ActiveOp::None) {
+            ActiveOp::Stroke(s) => {
+                if let Some(r) = s.stroke.cancel(&mut self.doc) {
+                    self.refresh(r);
+                    self.bounds = HeightBounds::of(&self.comp);
+                }
+            }
+            ActiveOp::DragPoint { before, .. } | ActiveOp::DragMesh { before, .. } => {
+                let cur = std::mem::replace(&mut self.doc, *before);
+                self.after_change(&cur);
+            }
+            ActiveOp::RectSelect { .. } | ActiveOp::None => {}
+        }
+    }
+
+    pub fn discard_preview(&mut self) {
+        if let Some(p) = self.preview.take() {
+            self.jobs.cancel_kind(Kind::Operation);
+            let before = self.doc.clone();
+            if let Some(i) = self.doc.layer_index(p.layer) {
+                self.doc.layers.remove(i);
+            }
+            if self.doc.layer(self.doc.active_layer).is_none() {
+                self.doc.active_layer = self.doc.layers.last().map_or(0, |l| l.id);
+            }
+            self.after_change(&before);
+        }
+    }
+
+    /// Starts a procedural operation in the background.
+    pub fn start_operation(&mut self, spec: OperationSpec, purpose: OpPurpose) {
+        if let Err(e) = spec.validate(&self.doc) {
+            self.notify(e, true);
+            return;
+        }
+        self.jobs.cancel_kind(Kind::Operation);
+        let scope = match &spec {
+            OperationSpec::Noise { scope, .. } | OperationSpec::Thermal { scope, .. } | OperationSpec::Hydraulic { scope, .. } => *scope,
+        };
+        // Operations read the terrain without their own (preview or regenerated) layer.
+        let mut base_doc = self.doc.clone();
+        let skip = match purpose {
+            OpPurpose::Preview => self.preview.as_ref().map(|p| p.layer),
+            OpPurpose::Regenerate(id) => Some(id),
+        };
+        if let Some(i) = skip.and_then(|id| base_doc.layer_index(id)) {
+            base_doc.layers.remove(i);
+        }
+        let comp = base_doc.composite();
+        let input = OpInput::capture(&base_doc, &comp, scope);
+        let label = spec.layer_name();
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::Operation, label, true, move |h| {
+            let result = astraeus_core::ops::run(&spec, &input, &h.progress, &h.cancel).map_err(|e| match e {
+                astraeus_core::ops::OpError::Cancelled => "cancelled".to_string(),
+                astraeus_core::ops::OpError::Invalid(m) => m,
+            });
+            Outcome::Operation { purpose, spec, result }
+        });
+    }
+
+    fn apply_op_result(&mut self, purpose: OpPurpose, spec: OperationSpec, delta: Vec<f32>) {
+        let s = self.doc.spec;
+        let raster = astraeus_core::TiledRaster::from_slice(s.columns, s.rows, &delta);
+        match purpose {
+            OpPurpose::Preview => {
+                if self.dialogs.operation.is_none() {
+                    return; // dialog closed while running
+                }
+                let before = self.doc.clone();
+                let id = match &self.preview {
+                    Some(p) if self.doc.layer(p.layer).is_some() => p.layer,
+                    _ => {
+                        let active = self.doc.active_layer;
+                        self.doc.add_layer("Preview", spec.source(), Some(active))
+                    }
+                };
+                if let Some(l) = self.doc.layer_mut(id) {
+                    l.delta = raster;
+                    l.source = spec.source();
+                    l.name = format!("Preview: {}", spec.layer_name());
+                }
+                self.preview = Some(ProcPreview { layer: id, spec });
+                self.after_change(&before);
+            }
+            OpPurpose::Regenerate(id) => {
+                let name = spec.layer_name();
+                self.edit(&format!("Regenerate {name}"), |d| {
+                    if let Some(l) = d.layer_mut(id) {
+                        l.delta = raster;
+                        l.source = spec.source();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Keeps the previewed procedural layer as a normal, undoable layer.
+    pub fn accept_preview(&mut self) {
+        if let Some(p) = self.preview.take() {
+            let name = p.spec.layer_name();
+            if let Some(l) = self.doc.layer_mut(p.layer) {
+                l.name = name.clone();
+            }
+            self.doc.active_layer = p.layer;
+            self.masks_dirty = Some(self.doc.spec.full_rect());
+            self.commit(&format!("Add {name}"));
+        }
+    }
+
+    // ---------- file operations ----------
+
+    pub fn spawn_open(&mut self, path: Option<PathBuf>) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Opening", false, move |_| {
+            let path = match path {
+                Some(p) => p,
+                None => match rfd::FileDialog::new().add_filter("Astraeus project", &["astraeus"]).pick_file() {
+                    Some(p) => p,
+                    None => return Outcome::Cancelled,
+                },
+            };
+            let result = load_document(&path).map_err(|e| e.to_string());
+            Outcome::Opened { path, result }
+        });
+    }
+
+    pub fn spawn_save(&mut self, save_as: bool) {
+        if self.jobs.busy(Kind::File) || !self.op.is_none() {
+            return;
+        }
+        if self.preview.is_some() {
+            self.notify("Apply or cancel the procedural preview before saving.", true);
+            return;
+        }
+        let snapshot = self.doc.clone();
+        let state_id = self.history.state_id();
+        let existing = if save_as { None } else { self.project_path.clone() };
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Saving", false, move |_| {
+            let path = match existing {
+                Some(p) => p,
+                None => match rfd::FileDialog::new().add_filter("Astraeus project", &["astraeus"]).set_file_name("terrain.astraeus").save_file() {
+                    Some(p) if p.extension().is_none() => p.with_extension("astraeus"),
+                    Some(p) => p,
+                    None => return Outcome::Cancelled,
+                },
+            };
+            let result = save_document(&path, &snapshot).map_err(|e| e.to_string());
+            Outcome::Saved { path, state_id, result }
+        });
+    }
+
+    pub fn resolved_materials(&self) -> Vec<u8> {
+        let mut m = Vec::new();
+        self.doc.resolve_materials(&self.comp, self.doc.spec.full_rect(), &mut m);
+        m
+    }
+
+    pub fn export_context(&self) -> astraeus_project::ExportContext {
+        astraeus_project::ExportContext {
+            terrain: self.doc.spec,
+            water_level: self.doc.water_level,
+            layers: self.doc.layers.len(),
+            splines: self.doc.splines.len(),
+            meshes: self.doc.meshes.len(),
+        }
+    }
+
+    pub fn spawn_export(&mut self, settings: ExportSettings) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let comp = self.comp.clone();
+        let mats = self.resolved_materials();
+        let info = self.export_context();
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Exporting", false, move |_| {
+            let Some(mut path) = rfd::FileDialog::new().add_filter("16-bit PNG heightmap", &["png"]).set_file_name("heightmap.png").save_file() else {
+                return Outcome::Cancelled;
+            };
+            if path.extension().is_none() {
+                path.set_extension("png");
+            }
+            let result = astraeus_project::export::prepare(&comp, &mats, &settings)
+                .and_then(|img| astraeus_project::export::write_export(&path, &img, &settings, &info).map_err(|e| e.to_string()));
+            Outcome::Exported { path, result }
+        });
+    }
+
+    fn autosave_tick(&mut self) {
+        let interval = self.settings.autosave_minutes;
+        if interval <= 0.0 || self.script.is_some() || self.preview.is_some() || !self.op.is_none() {
+            return;
+        }
+        let state = self.history.state_id();
+        if state == self.autosaved_state || !self.is_dirty() || self.jobs.busy(Kind::Autosave) {
+            return;
+        }
+        if self.last_autosave.elapsed().as_secs_f32() < interval * 60.0 {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        self.autosaved_state = state;
+        let snapshot = self.doc.clone();
+        let origin = self.project_path.as_ref().map_or("(unsaved project)".to_string(), |p| p.display().to_string());
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::Autosave, "Autosaving", false, move |_| {
+            let dir = jobs::autosave_dir();
+            let result = (|| {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                // Three rotating checkpoints.
+                let p = dir.join(format!("checkpoint-{}.astraeus", (secs / 60) % 3));
+                save_document(&p, &snapshot).map_err(|e| e.to_string())?;
+                std::fs::write(p.with_extension("txt"), format!("{origin}\nUnix time {secs}")).map_err(|e| e.to_string())
+            })();
+            Outcome::Autosaved { result }
+        });
+    }
+
+    pub fn clear_autosaves() {
+        for (p, _) in jobs::autosaves() {
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(p.with_extension("txt"));
+        }
+    }
+
+    fn poll_jobs(&mut self) {
+        for o in self.jobs.poll() {
+            match o {
+                Outcome::Cancelled => {}
+                Outcome::Saved { path, state_id, result } => match result {
+                    Ok(()) => {
+                        self.saved_state = state_id;
+                        self.settings.push_recent(&path.display().to_string());
+                        self.notify(format!("Saved {}", path.display()), false);
+                        self.project_path = Some(path);
+                        Self::clear_autosaves();
+                    }
+                    Err(e) => self.dialogs.error = Some(("Save failed — the previous file was kept".into(), e)),
+                },
+                Outcome::Autosaved { result } => {
+                    if let Err(e) = result {
+                        self.notify(format!("Autosave failed: {e}"), true);
+                    }
+                }
+                Outcome::Opened { path, result } => match result {
+                    Ok((d, v)) => {
+                        self.replace_document(d, Some(path.clone()), v);
+                        if v != 1 {
+                            self.notify(format!("Opened {}", path.display()), false);
+                        }
+                    }
+                    Err(e) => self.dialogs.error = Some((format!("Could not open {}", path.display()), e)),
+                },
+                Outcome::Exported { path, result } => match result {
+                    Ok(r) => {
+                        self.dialogs.export = None;
+                        self.notify(
+                            format!(
+                                "Exported {} ({}×{} px at {} studs/px, {} clipped)",
+                                path.display(),
+                                r.width_px,
+                                r.height_px,
+                                r.studs_per_pixel,
+                                r.clipped_low + r.clipped_high
+                            ),
+                            false,
+                        );
+                    }
+                    Err(e) => self.dialogs.error = Some(("Export failed".into(), e)),
+                },
+                Outcome::MeshFile { path } => {
+                    if let Some(p) = path {
+                        self.add_mesh_object(p);
+                    }
+                }
+                Outcome::MeshLoaded { key, result } => match result {
+                    Ok(m) => {
+                        self.renderer.add_mesh(&self.rs.device, &key, &m.positions, &m.normals);
+                        self.mesh_assets.insert(key, MeshAsset { data: Some(m), error: None });
+                    }
+                    Err(e) => {
+                        self.mesh_assets.insert(key, MeshAsset { data: None, error: Some(e.clone()) });
+                        self.notify(format!("Mesh missing or unreadable: {e}"), true);
+                    }
+                },
+                Outcome::StampFile { result } => match result.and_then(|(name, w, h, vals)| Stamp::from_gray(&name, w, h, &vals)) {
+                    Ok(s) => {
+                        self.stamps.push(s);
+                        self.stamp_index = self.stamps.len() - 1;
+                        self.tool = ToolId::Stamp;
+                    }
+                    Err(e) => self.notify(e, true),
+                },
+                Outcome::Operation { purpose, spec, result } => match result {
+                    Ok(delta) => self.apply_op_result(purpose, spec, delta),
+                    Err(e) if e == "cancelled" => self.notify("Operation cancelled; terrain unchanged.", false),
+                    Err(e) => self.notify(e, true),
+                },
+            }
+        }
+    }
+
+    pub fn add_mesh_object(&mut self, path: PathBuf) {
+        let key = path.display().to_string();
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Mesh".into());
+        let at = self.camera.target;
+        let y = self.comp_height_world(at.x, at.z).unwrap_or(at.y);
+        let mut new_id = 0;
+        self.edit(&format!("Import {name}"), |d| {
+            new_id = d.alloc_id();
+            d.meshes.push(astraeus_core::MeshObject {
+                id: new_id,
+                name,
+                path: key.clone(),
+                position: [at.x, y, at.z],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+                visible: true,
+            });
+        });
+        self.selected_mesh = Some(new_id);
+        self.tool = ToolId::Objects;
+        self.load_mesh_assets();
+    }
+
+    pub fn comp_height_world(&self, x: f32, z: f32) -> Option<f32> {
+        self.comp.surface_height(x, z).map(|h| h + self.doc.spec.origin[1])
     }
 
     // ---------- commands ----------
 
-    pub(crate) fn undo(&mut self) {
-        if self.stroke.is_some() {
-            return;
-        }
-        let r = self.history.undo(&mut self.field);
-        self.after_history(r);
+    pub fn request(&mut self, cmd: Command) {
+        self.pending.push(cmd);
     }
 
-    pub(crate) fn redo(&mut self) {
-        if self.stroke.is_some() {
-            return;
-        }
-        let r = self.history.redo(&mut self.field);
-        self.after_history(r);
-    }
-
-    fn after_history(&mut self, r: Option<Rect>) {
-        if let Some(r) = r {
-            // Undo can lower the maximum; recompute bounds exactly.
-            self.bounds = HeightBounds::of(&self.field);
-            self.dirty = Some(self.dirty.map_or(r, |d| d.union(r)));
+    fn guard_unsaved(&mut self, then: Command) -> bool {
+        if self.is_dirty() {
+            self.dialogs.confirm = Some(then);
+            false
+        } else {
+            true
         }
     }
 
-    pub(crate) fn cancel_stroke(&mut self) {
-        self.pending_begin = None;
-        if let Some(s) = self.stroke.take() {
-            let r = s.stroke.cancel(&mut self.field);
-            self.mark_dirty(r);
-            self.bounds = HeightBounds::of(&self.field);
+    /// Runs `cmd` after the user confirmed discarding changes.
+    pub fn run_confirmed(&mut self, cmd: Command) {
+        self.saved_state = self.history.state_id();
+        if cmd == Command::Quit {
+            self.allow_close = true;
+        }
+        self.run(cmd);
+    }
+
+    pub fn run(&mut self, cmd: Command) {
+        let busy_op = !self.op.is_none();
+        match cmd {
+            Command::New => {
+                if !busy_op && self.guard_unsaved(Command::New) {
+                    self.dialogs.open_new(&self.doc.spec);
+                }
+            }
+            Command::Open => {
+                if !busy_op && self.guard_unsaved(Command::Open) {
+                    self.spawn_open(None);
+                }
+            }
+            Command::OpenPath(p) => {
+                if !busy_op && self.guard_unsaved(Command::OpenPath(p.clone())) {
+                    self.spawn_open(Some(p));
+                }
+            }
+            Command::Save => self.spawn_save(false),
+            Command::SaveAs => self.spawn_save(true),
+            Command::Export => self.dialogs.open_export(&self.comp),
+            Command::ImportMesh => {
+                if !self.jobs.busy(Kind::File) {
+                    let ctx = self.ctx.clone();
+                    self.jobs.spawn(&ctx, Kind::File, "Choosing mesh", false, |_| Outcome::MeshFile {
+                        path: rfd::FileDialog::new().add_filter("Wavefront OBJ", &["obj"]).pick_file(),
+                    });
+                }
+            }
+            Command::LoadStamp => {
+                if !self.jobs.busy(Kind::File) {
+                    let ctx = self.ctx.clone();
+                    self.jobs.spawn(&ctx, Kind::File, "Loading stamp", false, |_| {
+                        let Some(p) = rfd::FileDialog::new().add_filter("Grayscale PNG", &["png"]).pick_file() else {
+                            return Outcome::Cancelled;
+                        };
+                        Outcome::StampFile { result: load_gray_png(&p) }
+                    });
+                }
+            }
+            Command::Settings => self.dialogs.settings = true,
+            Command::Shortcuts => self.dialogs.shortcuts = true,
+            Command::Palette => self.dialogs.open_palette(),
+            Command::Quit => {
+                if self.allow_close || self.guard_unsaved(Command::Quit) {
+                    self.allow_close = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Command::Undo => self.undo(),
+            Command::Redo => self.redo(),
+            Command::Tool(t) => {
+                if busy_op {
+                    return;
+                }
+                self.tool = t;
+                if t != ToolId::Ramp {
+                    self.ramp = Default::default();
+                }
+                self.view.show_layer_mask = t == ToolId::Protect && self.mask_to_layer;
+            }
+            Command::FrameAll => self.frame_terrain(),
+            Command::FrameSelection => self.frame_selection(),
+            Command::ViewTop => self.camera.top(),
+            Command::ViewFront => self.camera.front(),
+            Command::ViewSide => self.camera.side(),
+            Command::ToggleOrtho => self.camera.ortho = !self.camera.ortho,
+            Command::ToggleGrid => self.view.grid = !self.view.grid,
+            Command::ToggleWire => self.view.wireframe = !self.view.wireframe,
+            Command::ToggleContours => {
+                self.view.contour_interval = if self.view.contour_interval > 0.0 { 0.0 } else { self.default_contour() };
+            }
+            Command::ToggleWater => self.view.water = !self.view.water,
+            Command::ToggleRobloxPreview => {
+                self.roblox_preview = !self.roblox_preview;
+                self.dirty = Some(self.doc.spec.full_rect());
+                self.notify(
+                    if self.roblox_preview {
+                        "Roblox preview (approximation): 4-stud cells, 16-bit quantization; use Material shading for the colormap. Not a validated Studio result."
+                    } else {
+                        "Roblox preview off"
+                    },
+                    false,
+                );
+            }
+            Command::ColorMode(m) => self.view.color_mode = m,
+            Command::AddLayer => {
+                let active = self.doc.active_layer;
+                self.edit("Add layer", |d| {
+                    let n = d.layers.len() + 1;
+                    let id = d.add_layer(&format!("Layer {n}"), LayerSource::Sculpt, Some(active));
+                    d.active_layer = id;
+                });
+            }
+            Command::DuplicateLayer => {
+                let active = self.doc.active_layer;
+                self.edit("Duplicate layer", |d| {
+                    if let Some(i) = d.layer_index(active) {
+                        let mut l = d.layers[i].clone();
+                        l.id = d.alloc_id();
+                        l.name = format!("{} copy", l.name);
+                        let id = l.id;
+                        d.layers.insert(i + 1, l);
+                        d.active_layer = id;
+                    }
+                });
+            }
+            Command::DeleteLayer => {
+                if self.doc.layers.len() <= 1 {
+                    self.notify("The last layer cannot be deleted; bake it into the base instead.", true);
+                    return;
+                }
+                let active = self.doc.active_layer;
+                self.edit("Delete layer", |d| {
+                    if let Some(i) = d.layer_index(active) {
+                        d.layers.remove(i);
+                        d.active_layer = d.layers[i.saturating_sub(1).min(d.layers.len() - 1)].id;
+                    }
+                });
+            }
+            Command::MergeDown => {
+                let mut test = self.doc.clone();
+                match test.merge_down(self.doc.active_layer) {
+                    Ok(()) => self.edit("Merge layer down", |d| *d = test),
+                    Err(e) => self.notify(e, true),
+                }
+            }
+            Command::BakeLayers => self.edit("Bake layers into base", |d| d.bake_layers_to_base()),
+            Command::AddLayerMask => {
+                let active = self.doc.active_layer;
+                self.edit("Add layer mask", |d| {
+                    let (c, r) = (d.spec.columns, d.spec.rows);
+                    if let Some(l) = d.layer_mut(active) {
+                        l.mask.get_or_insert_with(|| astraeus_core::TiledRaster::new(c, r, 1.0));
+                    }
+                });
+                self.mask_to_layer = true;
+                self.tool = ToolId::Protect;
+                self.view.show_layer_mask = true;
+                self.masks_dirty = Some(self.doc.spec.full_rect());
+            }
+            Command::RemoveLayerMask => {
+                let active = self.doc.active_layer;
+                self.edit("Remove layer mask", |d| {
+                    if let Some(l) = d.layer_mut(active) {
+                        l.mask = None;
+                    }
+                });
+                self.mask_to_layer = false;
+                self.view.show_layer_mask = false;
+            }
+            Command::SelectAll => self.edit("Select all", |d| {
+                d.selection.fill(1.0);
+                d.selection_active = true;
+            }),
+            Command::SelectNone => self.edit("Deselect", |d| {
+                d.selection.fill(0.0);
+                d.selection_active = false;
+            }),
+            Command::InvertSelection => self.edit("Invert selection", |d| {
+                if !d.selection_active {
+                    d.selection.fill(0.0);
+                }
+                let full = d.spec.full_rect();
+                d.selection.update_rect(full, |_, _, v| *v = 1.0 - *v);
+                d.selection_active = true;
+            }),
+            Command::ClearProtection => self.edit("Clear protection", |d| d.protect.fill(0.0)),
+            Command::InvertProtection => self.edit("Invert protection", |d| {
+                let full = d.spec.full_rect();
+                d.protect.update_rect(full, |_, _, v| *v = 1.0 - *v);
+            }),
+            Command::ProtectSelection => {
+                if !self.doc.selection_active {
+                    self.notify("Nothing is selected.", true);
+                    return;
+                }
+                self.edit("Protect selection", |d| {
+                    let sel = d.selection.clone();
+                    let full = d.spec.full_rect();
+                    d.protect.update_rect(full, |i, j, v| *v = v.max(sel.get(i, j)));
+                });
+            }
+            Command::Noise => self.dialogs.open_operation(OperationSpec::Noise { params: Default::default(), scope: Scope::WholeTerrain }, None),
+            Command::Thermal => self.dialogs.open_operation(OperationSpec::Thermal { params: Default::default(), scope: Scope::WholeTerrain }, None),
+            Command::Hydraulic => self.dialogs.open_operation(OperationSpec::Hydraulic { params: Default::default(), scope: Scope::WholeTerrain }, None),
+            Command::DeleteSelected => self.delete_selected(),
+            Command::RadiusDown => self.adjust_radius(1.0 / 1.15),
+            Command::RadiusUp => self.adjust_radius(1.15),
+            Command::StrengthDown => self.adjust_strength(1.0 / 1.15),
+            Command::StrengthUp => self.adjust_strength(1.15),
+            Command::RotateStamp(d) => self.stamp_rotation = (self.stamp_rotation + d).rem_euclid(360.0),
+            Command::SampleMaterial => {
+                if let Some(p) = self.hover {
+                    let s = self.doc.spec;
+                    let (gx, gz) = s.world_to_grid(p.x, p.z);
+                    let i = (gx.round().max(0.0) as u32).min(s.columns - 1);
+                    let j = (gz.round().max(0.0) as u32).min(s.rows - 1);
+                    if let Some(m) = self.mats.get((j * s.columns + i) as usize).and_then(|m| Material::from_index(*m)) {
+                        self.paint_material = m;
+                        self.notify(format!("Sampled {}", m.display_name()), false);
+                    }
+                }
+            }
+            Command::ApplyRamp => match self.tool {
+                ToolId::Ramp => crate::viewport::apply_ramp(self),
+                ToolId::Road | ToolId::River => self.selected_point = None,
+                _ => {}
+            },
         }
     }
 
-    pub(crate) fn frame_terrain(&mut self) {
-        let s = self.field.spec();
+    pub fn default_contour(&self) -> f32 {
+        let range = (self.bounds.hi - self.bounds.lo).max(10.0);
+        let raw = range / 20.0;
+        let p = 10f32.powf(raw.log10().floor());
+        [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * p).find(|v| *v >= raw).unwrap_or(10.0 * p)
+    }
+
+    pub fn adjust_radius(&mut self, f: f32) {
+        self.brush.radius *= f;
+        self.brush = self.brush.sanitized();
+    }
+
+    pub fn adjust_strength(&mut self, f: f32) {
+        match self.tool {
+            ToolId::Sculpt(t) => self.brush.scale_strength(t, f),
+            ToolId::Stamp => self.stamp_intensity = (self.stamp_intensity * f).clamp(0.1, 5000.0),
+            ToolId::Protect | ToolId::SelectBrush => self.mask_opacity = (self.mask_opacity * f).clamp(0.05, 1.0),
+            _ => {}
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        match (self.tool, self.selected_spline, self.selected_point) {
+            (ToolId::Road | ToolId::River, Some(sid), Some(pi)) => {
+                self.edit("Delete control point", |d| {
+                    if let Some(s) = d.splines.iter_mut().find(|s| s.id == sid) {
+                        if pi < s.points.len() {
+                            s.points.remove(pi);
+                        }
+                    }
+                });
+                self.selected_point = None;
+            }
+            (ToolId::Road | ToolId::River, Some(sid), None) => {
+                self.edit("Delete spline", |d| d.splines.retain(|s| s.id != sid));
+                self.selected_spline = None;
+            }
+            (ToolId::Objects, _, _) => {
+                if let Some(id) = self.selected_mesh.take() {
+                    self.edit("Delete mesh", |d| d.meshes.retain(|m| m.id != id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn frame_terrain(&mut self) {
+        let s = self.doc.spec;
         let (fw, fl) = s.footprint();
         let (lo, hi) = (self.bounds.lo + s.origin[1], self.bounds.hi + s.origin[1]);
         let aspect = (self.viewport.width() / self.viewport.height().max(1.0)).max(0.1);
@@ -227,949 +1176,139 @@ impl EditorApp {
         );
     }
 
-    fn adjust_radius(&mut self, f: f32) {
-        self.brush.radius *= f;
-        self.brush = self.brush.sanitized();
-    }
-
-    fn adjust_strength(&mut self, f: f32) {
-        match self.tool {
-            Tool::RaiseLower => self.brush.raise_rate *= f,
-            Tool::Smooth => self.brush.smooth_rate *= f,
-            // Scale the remaining gap so the rate stays below 1.
-            Tool::Flatten => self.brush.flatten_rate = 1.0 - (1.0 - self.brush.flatten_rate) / f,
-        }
-        self.brush = self.brush.sanitized();
-    }
-
-    fn request(&mut self, p: Pending) {
-        if self.is_dirty() {
-            self.confirm = Some(p);
-        } else {
-            self.perform(p);
-        }
-    }
-
-    fn perform(&mut self, p: Pending) {
-        match p {
-            Pending::New => {
-                let s = self.field.spec();
-                let (w, l) = s.footprint();
-                self.new_form = Some(NewForm { width: w, length: l, spacing: s.spacing, elevation: 0.0, content: Content::Flat });
-            }
-            Pending::Open => self.spawn_open(),
-            Pending::Quit => self.allow_close = true,
-        }
-    }
-
-    fn spawn_job(&mut self, ctx: &egui::Context, label: &'static str, work: impl FnOnce() -> Job + Send + 'static) {
-        if self.job_running.is_some() {
+    fn frame_selection(&mut self) {
+        let s = self.doc.spec;
+        let aspect = (self.viewport.width() / self.viewport.height().max(1.0)).max(0.1);
+        if let Some(m) = self.selected_mesh.and_then(|id| self.doc.meshes.iter().find(|m| m.id == id)) {
+            let p = Vec3::from(m.position);
+            let r = self.mesh_assets.get(&m.path).and_then(|a| a.data.as_ref()).map_or(20.0, |d| {
+                (Vec3::from(d.max) - Vec3::from(d.min)).length() * 0.5 * Vec3::from(m.scale).max_element()
+            });
+            self.camera.frame(p - Vec3::splat(r), p + Vec3::splat(r), aspect);
             return;
         }
-        self.job_running = Some(label);
-        let tx = self.jobs_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(work());
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_open(&mut self) {
-        let ctx = self.ctx.clone();
-        if let Some(ctx) = ctx {
-            self.spawn_job(&ctx, "Opening", || {
-                let Some(path) = rfd::FileDialog::new().add_filter("Astraeus project", &["astraeus"]).pick_file() else {
-                    return Job::Cancelled;
-                };
-                let result = load_project(&path).map_err(|e| e.to_string());
-                Job::Opened { path, result }
-            });
-        }
-    }
-
-    fn spawn_save(&mut self, ctx: &egui::Context, save_as: bool) {
-        let snapshot = self.field.clone();
-        let state_id = self.history.state_id();
-        let existing = if save_as { None } else { self.project_path.clone() };
-        self.spawn_job(ctx, "Saving", move || {
-            let path = match existing {
-                Some(p) => p,
-                None => match rfd::FileDialog::new()
-                    .add_filter("Astraeus project", &["astraeus"])
-                    .set_file_name("terrain.astraeus")
-                    .save_file()
-                {
-                    Some(p) if p.extension().is_none() => p.with_extension("astraeus"),
-                    Some(p) => p,
-                    None => return Job::Cancelled,
-                },
-            };
-            let result = save_project(&path, &snapshot).map_err(|e| e.to_string());
-            Job::Saved { path, state_id, result }
-        });
-    }
-
-    fn spawn_export(&mut self, ctx: &egui::Context, settings: ExportSettings) {
-        let snapshot = self.field.clone();
-        self.spawn_job(ctx, "Exporting", move || {
-            let Some(mut path) =
-                rfd::FileDialog::new().add_filter("16-bit PNG heightmap", &["png"]).set_file_name("heightmap.png").save_file()
-            else {
-                return Job::Cancelled;
-            };
-            if path.extension().is_none() {
-                path.set_extension("png");
-            }
-            let result = export_heightmap(&path, &snapshot, &settings).map_err(|e| e.to_string());
-            Job::Exported { path, result }
-        });
-    }
-
-    fn poll_jobs(&mut self, ctx: &egui::Context) {
-        while let Ok(job) = self.jobs_rx.try_recv() {
-            self.job_running = None;
-            match job {
-                Job::Cancelled => {}
-                Job::Saved { path, state_id, result } => match result {
-                    Ok(()) => {
-                        self.saved_state = state_id;
-                        self.toast(ctx, format!("Saved {}", path.display()));
-                        self.project_path = Some(path);
-                    }
-                    Err(e) => self.error = Some(("Save failed — the previous file was kept".into(), e)),
-                },
-                Job::Opened { path, result } => match result {
-                    Ok(f) => {
-                        self.replace_terrain(f, Some(path.clone()));
-                        self.toast(ctx, format!("Opened {}", path.display()));
-                    }
-                    Err(e) => self.error = Some((format!("Could not open {}", path.display()), e)),
-                },
-                Job::Exported { path, result } => match result {
-                    Ok(r) => {
-                        self.export_form = None;
-                        self.toast(
-                            ctx,
-                            format!("Exported {} ({}×{} px, {} clipped)", path.display(), r.width_px, r.height_px, r.clipped_low + r.clipped_high),
-                        );
-                    }
-                    Err(e) => self.error = Some(("Export failed".into(), e)),
-                },
-            }
-        }
-    }
-
-    // ---------- viewport ----------
-
-    fn ndc(&self, at: [f32; 2]) -> (f32, f32, f32) {
-        let r = self.viewport;
-        let aspect = r.width() / r.height().max(1.0);
-        (at[0] / r.width() * 2.0 - 1.0, 1.0 - at[1] / r.height() * 2.0, aspect)
-    }
-
-    pub(crate) fn pick_at(&self, at: [f32; 2]) -> Option<Vec3> {
-        let (x, y, aspect) = self.ndc(at);
-        let (o, d) = self.camera.ray(x, y, aspect);
-        pick(&self.field, self.bounds, o, d)
-    }
-
-    fn surface_rel(&self, p: Vec3) -> f32 {
-        p.y - self.field.spec().origin[1]
-    }
-
-    pub(crate) fn apply_actions(&mut self, actions: &[Action], now: f64) {
-        for &a in actions {
-            match a {
-                Action::Orbit(d) => self.camera.orbit(d[0], d[1]),
-                Action::Pan(d) => self.camera.pan(d[0], d[1], self.viewport.height()),
-                Action::Zoom { factor, at } => {
-                    let pivot = self.pick_at(at).unwrap_or_else(|| {
-                        let (x, y, aspect) = self.ndc(at);
-                        let (o, d) = self.camera.ray(x, y, aspect);
-                        let t = if d.y.abs() > 1e-4 { (self.camera.target.y - o.y) / d.y } else { -1.0 };
-                        if t > 0.0 { o + d * t } else { self.camera.target }
-                    });
-                    self.camera.zoom_about(pivot, factor);
-                }
-                Action::SampleElevation { at } => {
-                    if let Some(p) = self.pick_at(at) {
-                        self.brush.flatten_elevation = self.surface_rel(p);
-                        self.brush.flatten_mode = FlattenTarget::Fixed;
-                    }
-                }
-                Action::StrokeBegin { at, shift, ctrl } => {
-                    self.pending_begin = Some((shift, ctrl));
-                    self.try_begin(at, now);
-                }
-                Action::StrokeMove { at } => {
-                    let Some(at) = at else { continue };
-                    if self.stroke.is_none() {
-                        self.try_begin(at, now);
-                        continue;
-                    }
-                    let st = self.stroke.as_mut().unwrap();
-                    // A stationary cursor keeps its position: re-picking a rising surface would creep toward the camera.
-                    let xz = if st.last_pos == Some(at) { st.last_xz } else { None };
-                    let xz = xz.or_else(|| self.pick_at(at).map(|p| (p.x, p.z)));
-                    let t0 = Instant::now();
-                    let st = self.stroke.as_mut().unwrap();
-                    if let Some((x, z)) = xz {
-                        st.stroke.add_sample(&mut self.field, x, z, now);
-                        st.last_pos = Some(at);
-                        st.last_xz = Some((x, z));
-                    }
-                    let r = st.stroke.take_dirty();
-                    self.stats.brush_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    self.mark_dirty(r);
-                }
-                Action::StrokeEnd => {
-                    self.pending_begin = None;
-                    if let Some(s) = self.stroke.take() {
-                        let label = s.stroke.op().label();
-                        if let Some(edit) = s.stroke.commit(&self.field, label) {
-                            self.history.push(edit);
-                        }
-                    }
-                }
-                Action::StrokeCancel => self.cancel_stroke(),
-            }
-        }
-    }
-
-    fn try_begin(&mut self, at: [f32; 2], now: f64) {
-        let Some((shift, ctrl)) = self.pending_begin else { return };
-        let Some(p) = self.pick_at(at) else { return };
-        let op = DabOp::resolve(self.tool, shift, ctrl, &self.brush, self.surface_rel(p));
-        let stroke = Stroke::begin(&self.field, op, self.brush, p.x, p.z, now);
-        self.stroke = Some(ActiveStroke { stroke, last_pos: Some(at), last_xz: Some((p.x, p.z)) });
-        self.pending_begin = None;
-    }
-
-    /// The operation the brush would perform now (active stroke, or with the held modifiers).
-    fn effective_op(&self, shift: bool, ctrl: bool) -> DabOp {
-        if let Some(s) = &self.stroke {
-            return s.stroke.op();
-        }
-        let h = self.hover.map(|p| self.surface_rel(p)).unwrap_or(0.0);
-        DabOp::resolve(self.tool, shift, ctrl, &self.brush, h)
-    }
-
-    fn pointer_frame(&self, ctx: &egui::Context, hovered: bool) -> PointerFrame {
-        ctx.input(|i| {
-            let p = &i.pointer;
-            PointerFrame {
-                pos: p.latest_pos().map(|q| [q.x - self.viewport.min.x, q.y - self.viewport.min.y]),
-                hovered,
-                primary_pressed: p.button_pressed(PointerButton::Primary),
-                primary_down: p.button_down(PointerButton::Primary),
-                middle_pressed: p.button_pressed(PointerButton::Middle),
-                middle_down: p.button_down(PointerButton::Middle),
-                secondary_pressed: p.button_pressed(PointerButton::Secondary),
-                secondary_down: p.button_down(PointerButton::Secondary),
-                delta: [p.delta().x, p.delta().y],
-                scroll: i.smooth_scroll_delta.y,
-                shift: i.modifiers.shift,
-                ctrl: i.modifiers.ctrl,
-                alt: i.modifiers.alt,
-                focused: i.focused,
-                escape: i.key_pressed(Key::Escape),
-            }
-        })
-    }
-
-    fn viewport_ui(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let rect = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(rect, Sense::click_and_drag());
-        self.viewport = rect;
-        if self.frame_pending && rect.width() > 1.0 {
+        let rect = self
+            .selected_spline
+            .and_then(|id| self.doc.splines.iter().find(|s| s.id == id))
+            .and_then(|sp| sp.bounds(&s))
+            .or_else(|| self.doc.bounding_rect_of_selection());
+        let Some(r) = rect else {
             self.frame_terrain();
-            self.frame_pending = false;
-        }
-        let now = ctx.input(|i| i.time);
-        let modal_open = self.new_form.is_some() || self.export_form.is_some() || self.confirm.is_some() || self.error.is_some();
-        let mut pf = self.pointer_frame(&ctx, response.hovered() && !modal_open);
-        if let Some(script) = self.script.as_mut() {
-            pf = script.pointer(pf, rect.size());
-        }
-        let actions = self.controller.update(&pf, self.tool == Tool::Flatten && !pf.shift);
-        self.apply_actions(&actions, now);
-        if self.stroke.is_some() || self.controller.mode() != Mode::Idle {
-            ctx.request_repaint();
-        }
-        self.hover = if pf.hovered || self.stroke.is_some() { pf.pos.and_then(|p| self.pick_at(p)) } else { None };
-        if let Some(st) = &self.stroke
-            && let Some((x, z)) = st.last_xz {
-                let y = self.field.surface_height(x, z).unwrap_or(0.0) + self.field.spec().origin[1];
-                self.hover = Some(Vec3::new(x, y, z));
-            }
-
-        // Upload changed regions, then draw.
-        let t_up = Instant::now();
-        if let Some(r) = self.dirty.take() {
-            self.stats.upload_bytes += r.width() as u64 * r.height() as u64 * 4;
-            self.renderer.upload_region(&self.rs.queue, &self.field, r);
-        }
-        let ppp = ctx.pixels_per_point();
-        let px = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
-        let brush = self.hover.map(|p| {
-            let op = self.effective_op(pf.shift, pf.ctrl);
-            let oy = self.field.spec().origin[1];
-            let (color, flatten_y) = match op {
-                DabOp::Raise { sign } if sign < 0.0 => ([0.20, 0.55, 1.0], None),
-                DabOp::Raise { .. } => ([0.95, 0.55, 0.12], None),
-                DabOp::Smooth => ([0.80, 0.82, 0.86], None),
-                DabOp::Flatten { target } => ([0.25, 0.85, 0.75], Some(oy + target)),
-            };
-            BrushVisual {
-                x: p.x,
-                z: p.z,
-                radius: self.brush.radius,
-                color,
-                falloff: Falloff::ALL.iter().position(|f| *f == self.brush.falloff).unwrap_or(0) as u32,
-                flatten_y,
-            }
-        });
-        let range = (self.bounds.lo, self.bounds.hi.max(self.bounds.lo + 1.0));
-        let recreated =
-            self.renderer.render(&self.rs.device, &self.rs.queue, px, &self.camera, &self.field, range, brush, self.view);
-        self.stats.upload_ms += t_up.elapsed().as_secs_f64() * 1000.0;
-        if let Some(view) = self.renderer.output_view() {
-            let mut r = self.rs.renderer.write();
-            match self.texture {
-                Some(id) if recreated => r.update_egui_texture_from_wgpu_texture(&self.rs.device, view, egui_wgpu::wgpu::FilterMode::Linear, id),
-                None => self.texture = Some(r.register_native_texture(&self.rs.device, view, egui_wgpu::wgpu::FilterMode::Linear)),
-                _ => {}
-            }
-        }
-        let painter = ui.painter_at(rect);
-        if let Some(id) = self.texture {
-            painter.image(id, rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        self.paint_gizmo(&painter, rect);
-        let proj = if self.camera.ortho { "Orthographic" } else { "Perspective" };
-        let top = if self.camera.pitch > 89.0f32.to_radians() { " · Top" } else { "" };
-        painter.text(rect.min + vec2(12.0, 10.0), Align2::LEFT_TOP, format!("{proj}{top}"), FontId::proportional(12.5), theme::TEXT_DIM);
-        if self.stroke.is_some() {
-            painter.text(
-                rect.min + vec2(12.0, 28.0),
-                Align2::LEFT_TOP,
-                "Stroke active · Esc cancels",
-                FontId::proportional(12.0),
-                theme::ACCENT,
-            );
-        }
-        if response.hovered() && self.stroke.is_none() {
-            ctx.set_cursor_icon(match self.controller.mode() {
-                Mode::Orbit | Mode::Pan => egui::CursorIcon::Grabbing,
-                _ => egui::CursorIcon::Crosshair,
-            });
-        }
-        self.status_pf = pf;
-    }
-
-    fn paint_gizmo(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let c = pos2(rect.left() + 46.0, rect.bottom() - 46.0);
-        painter.circle_filled(c, 34.0, Color32::from_rgba_unmultiplied(20, 21, 24, 170));
-        let (r, u, f) = (self.camera.right(), self.camera.up(), self.camera.forward());
-        let mut axes = [
-            (Vec3::X, "X", Color32::from_rgb(230, 90, 80)),
-            (Vec3::Y, "Y", Color32::from_rgb(130, 200, 90)),
-            (Vec3::Z, "Z", Color32::from_rgb(80, 140, 235)),
-        ];
-        axes.sort_by(|a, b| b.0.dot(f).partial_cmp(&a.0.dot(f)).unwrap());
-        for (a, label, col) in axes {
-            let tip = c + vec2(a.dot(r), -a.dot(u)) * 26.0;
-            let neg = c - vec2(a.dot(r), -a.dot(u)) * 26.0;
-            painter.circle_filled(neg, 3.0, col.gamma_multiply(0.35));
-            painter.line_segment([c, tip], UiStroke::new(2.0, col));
-            painter.circle_filled(tip, 7.5, col);
-            painter.text(tip, Align2::CENTER_CENTER, label, FontId::proportional(10.5), Color32::from_rgb(15, 15, 18));
-        }
-    }
-
-    // ---------- panels ----------
-
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.horizontal_centered(|ui| {
-            ui.label(egui::RichText::new("ASTRAEUS").color(theme::ACCENT).strong().size(13.0));
-            ui.separator();
-            let idle = self.job_running.is_none() && self.stroke.is_none();
-            if ui.add_enabled(idle, egui::Button::new("New")).on_hover_text("New terrain (Ctrl+N)").clicked() {
-                self.request(Pending::New);
-            }
-            if ui.add_enabled(idle, egui::Button::new("Open")).on_hover_text("Open project (Ctrl+O)").clicked() {
-                self.ctx = Some(ctx.clone());
-                self.request(Pending::Open);
-            }
-            if ui.add_enabled(idle, egui::Button::new("Save")).on_hover_text("Save (Ctrl+S) · Save As: Ctrl+Shift+S").clicked() {
-                self.spawn_save(&ctx, false);
-            }
-            if ui.add_enabled(idle, egui::Button::new("Export")).on_hover_text("Export 16-bit PNG heightmap (Ctrl+E)").clicked() {
-                self.open_export();
-            }
-            ui.separator();
-            let undo_tip = self.history.undo_label().map_or("Nothing to undo".to_owned(), |l| format!("Undo {l} (Ctrl+Z)"));
-            if ui.add_enabled(self.history.can_undo() && self.stroke.is_none(), egui::Button::new("Undo")).on_hover_text(undo_tip).on_disabled_hover_text("Nothing to undo").clicked() {
-                self.undo();
-            }
-            let redo_tip = self.history.redo_label().map_or("Nothing to redo".to_owned(), |l| format!("Redo {l} (Ctrl+Shift+Z / Ctrl+Y)"));
-            if ui.add_enabled(self.history.can_redo() && self.stroke.is_none(), egui::Button::new("Redo")).on_hover_text(redo_tip).on_disabled_hover_text("Nothing to redo").clicked() {
-                self.redo();
-            }
-            ui.separator();
-            if ui.selectable_label(self.camera.ortho, "Ortho").on_hover_text("Toggle orthographic / perspective (O)").clicked() {
-                self.camera.ortho = !self.camera.ortho;
-            }
-            if ui.button("Top").on_hover_text("Top view: +X right, +Z down (T)").clicked() {
-                self.camera.top();
-            }
-            if ui.button("Frame").on_hover_text("Frame terrain (F)").clicked() {
-                self.frame_terrain();
-            }
-            ui.separator();
-            ui.toggle_value(&mut self.view.grid, "Grid").on_hover_text("Ground grid (G)");
-            ui.toggle_value(&mut self.view.wireframe, "Wire").on_hover_text("Sample-grid wireframe (W)");
-            ui.toggle_value(&mut self.view.elevation_colors, "Elevation").on_hover_text("Elevation colouring (E)");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.toggle_value(&mut self.right_open, "Properties").on_hover_text("Show or hide the properties panel");
-                ui.toggle_value(&mut self.left_open, "Tools").on_hover_text("Show or hide the tool strip");
-                ui.separator();
-                let name = self.project_path.as_ref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
-                let dirty = if self.is_dirty() { " •" } else { "" };
-                ui.label(egui::RichText::new(format!("{name}{dirty}")).color(theme::TEXT_DIM));
-            });
-        });
-    }
-
-    fn tool_strip(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        for (k, tool) in Tool::ALL.into_iter().enumerate() {
-            let tip = match tool {
-                Tool::RaiseLower => "Raise / Lower (1)\nDrag to raise · Ctrl inverts to lower\nShift: temporary Smooth",
-                Tool::Smooth => "Smooth (2)\nRelaxes toward the local average",
-                Tool::Flatten => "Flatten (3)\nPulls toward a target elevation\nCtrl+click samples the target · Shift: temporary Smooth",
-            };
-            let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
-            let selected = self.tool == tool;
-            let p = ui.painter();
-            let bg = if selected {
-                Color32::from_rgb(70, 54, 30)
-            } else if resp.hovered() {
-                Color32::from_rgb(48, 50, 56)
-            } else {
-                Color32::TRANSPARENT
-            };
-            p.rect_filled(rect, 5.0, bg);
-            if selected {
-                p.rect_stroke(rect, 5.0, UiStroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
-            }
-            let col = if selected { theme::ACCENT } else if resp.hovered() { Color32::WHITE } else { theme::TEXT };
-            draw_tool_icon(p, rect.shrink(9.0), tool, col);
-            p.text(rect.right_bottom() - vec2(4.0, 3.0), Align2::RIGHT_BOTTOM, format!("{}", k + 1), FontId::proportional(9.5), theme::TEXT_DIM);
-            if resp.on_hover_text(tip).clicked() {
-                self.tool = tool;
-            }
-            ui.add_space(2.0);
-        }
-    }
-
-    fn properties(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.heading(self.tool.label());
-            ui.add_space(2.0);
-            egui::Grid::new("brush").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                ui.label("Radius").on_hover_text("Brush radius in studs ( [ and ] adjust )");
-                let (lo, hi) = astraeus_core::brush::limits::RADIUS;
-                ui.add(egui::DragValue::new(&mut self.brush.radius).range(lo..=hi).speed(0.25).suffix(" studs").max_decimals(2));
-                ui.end_row();
-                ui.label("Strength").on_hover_text(strength_help(self.tool));
-                match self.tool {
-                    Tool::RaiseLower => {
-                        let (lo, hi) = astraeus_core::brush::limits::RAISE_RATE;
-                        ui.add(egui::DragValue::new(&mut self.brush.raise_rate).range(lo..=hi).speed(0.2).suffix(" studs/s").max_decimals(2));
-                    }
-                    Tool::Smooth => {
-                        let (lo, hi) = astraeus_core::brush::limits::SMOOTH_RATE;
-                        ui.add(egui::DragValue::new(&mut self.brush.smooth_rate).range(lo..=hi).speed(0.2).suffix(" passes/s").max_decimals(1));
-                    }
-                    Tool::Flatten => {
-                        let (lo, hi) = astraeus_core::brush::limits::FLATTEN_RATE;
-                        let mut pct = self.brush.flatten_rate * 100.0;
-                        if ui.add(egui::DragValue::new(&mut pct).range(lo * 100.0..=hi * 100.0).speed(0.2).suffix(" %/s").max_decimals(1)).changed() {
-                            self.brush.flatten_rate = pct / 100.0;
-                        }
-                    }
-                }
-                ui.end_row();
-                ui.label("Falloff");
-                egui::ComboBox::from_id_salt("falloff").selected_text(self.brush.falloff.label()).show_ui(ui, |ui| {
-                    for f in Falloff::ALL {
-                        ui.selectable_value(&mut self.brush.falloff, f, f.label());
-                    }
-                });
-                ui.end_row();
-            });
-            falloff_preview(ui, self.brush.falloff);
-            ui.label(egui::RichText::new(strength_help(self.tool)).small().color(theme::TEXT_DIM));
-            if self.tool == Tool::Flatten {
-                ui.add_space(6.0);
-                ui.label("Target elevation");
-                ui.radio_value(&mut self.brush.flatten_mode, FlattenTarget::StrokeStart, "Height under cursor at stroke start");
-                ui.radio_value(&mut self.brush.flatten_mode, FlattenTarget::Fixed, "Fixed elevation");
-                ui.horizontal(|ui| {
-                    ui.add_enabled(
-                        self.brush.flatten_mode == FlattenTarget::Fixed,
-                        egui::DragValue::new(&mut self.brush.flatten_elevation).speed(0.1).suffix(" studs").max_decimals(3),
-                    );
-                    if ui.add_enabled(self.hover.is_some(), egui::Button::new("Sample")).on_hover_text("Ctrl+click the terrain to sample").clicked()
-                        && let Some(p) = self.hover {
-                            self.brush.flatten_elevation = self.surface_rel(p);
-                            self.brush.flatten_mode = FlattenTarget::Fixed;
-                        }
-                });
-                let preview = match (self.brush.flatten_mode, self.hover) {
-                    (FlattenTarget::Fixed, _) => format!("Preview: {:.3} studs (teal disc)", self.brush.flatten_elevation),
-                    (FlattenTarget::StrokeStart, Some(p)) => format!("Preview: {:.3} studs under cursor", self.surface_rel(p)),
-                    _ => "Preview appears over the terrain".into(),
-                };
-                ui.label(egui::RichText::new(preview).small().color(theme::TEXT_DIM));
-            }
-            self.brush = self.brush.sanitized();
-            ui.add_space(10.0);
-            egui::CollapsingHeader::new("Terrain").default_open(true).show(ui, |ui| {
-                let s = *self.field.spec();
-                let (w, l) = s.footprint();
-                egui::Grid::new("terrain").num_columns(2).show(ui, |ui| {
-                    ui.label("Footprint");
-                    ui.label(format!("{w} × {l} studs"));
-                    ui.end_row();
-                    ui.label("Samples");
-                    ui.label(format!("{} × {}", s.columns, s.rows));
-                    ui.end_row();
-                    ui.label("Spacing");
-                    ui.label(format!("{} studs", s.spacing));
-                    ui.end_row();
-                    ui.label("Origin");
-                    ui.label(format!("{:.1}, {:.1}, {:.1}", s.origin[0], s.origin[1], s.origin[2]));
-                    ui.end_row();
-                    let (lo, hi) = self.field.min_max();
-                    ui.label("Elevation");
-                    ui.label(format!("{lo:.2} … {hi:.2} studs"));
-                    ui.end_row();
-                });
-                ui.label(egui::RichText::new("Columns +X · rows +Z · up +Y · cell-centre samples").small().color(theme::TEXT_DIM));
-            });
-            egui::CollapsingHeader::new("History").default_open(false).show(ui, |ui| {
-                let (u, r) = self.history.len();
-                ui.label(format!("{u} undo · {r} redo · {:.1} MB", self.history.byte_size() as f64 / 1e6));
-            });
-            egui::CollapsingHeader::new("Performance").default_open(false).show(ui, |ui| self.stats.ui(ui));
-        });
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let s = *self.field.spec();
-        let (w, l) = s.footprint();
-        let pf = self.status_pf;
-        ui.horizontal_centered(|ui| {
-            ui.label(format!("{w} × {l} studs · {} × {} samples @ {} studs", s.columns, s.rows, s.spacing));
-            ui.separator();
-            match self.hover {
-                Some(p) => ui.label(format!("X {:.1}  Z {:.1}  Elev {:.3}", p.x, p.z, self.surface_rel(p))),
-                None => ui.label(egui::RichText::new("Cursor off terrain").color(theme::TEXT_DIM)),
-            };
-            ui.separator();
-            let op = self.effective_op(pf.shift, pf.ctrl);
-            let strength = match op {
-                DabOp::Raise { .. } => format!("{:.2} studs/s", self.brush.raise_rate),
-                DabOp::Smooth => format!("{:.1} passes/s", self.brush.smooth_rate),
-                DabOp::Flatten { target } => format!("{:.1} %/s → {target:.3}", self.brush.flatten_rate * 100.0),
-            };
-            ui.label(format!("{} · r {:.2} studs · {strength} · {}", op.label(), self.brush.radius, self.brush.falloff.label()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(self.stats.summary()).color(theme::TEXT_DIM));
-                if let Some(label) = self.job_running {
-                    ui.separator();
-                    ui.label(format!("{label}…"));
-                    ui.add(egui::Spinner::new().size(12.0));
-                }
-                if let Some((msg, until)) = &self.toast
-                    && ui.ctx().input(|i| i.time) < *until {
-                        ui.separator();
-                        ui.label(egui::RichText::new(msg).color(theme::OK));
-                    }
-            });
-        });
-    }
-
-    fn open_export(&mut self) {
-        if self.export_form.is_none() {
-            self.export_form = Some(ExportForm { settings: ExportSettings::from_data(&self.field), cache: None });
-        }
-    }
-
-    fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(p) = self.confirm {
-            let mut close = false;
-            egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
-                ui.heading("Discard unsaved changes?");
-                ui.label("The current terrain has edits that are not saved.");
-                ui.horizontal(|ui| {
-                    if ui.button("Discard").clicked() {
-                        self.perform(p);
-                        if p == Pending::Quit {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-            });
-            if close {
-                self.confirm = None;
-            }
-        }
-        if let Some((title, detail)) = self.error.clone() {
-            egui::Modal::new(egui::Id::unique("error")).show(ctx, |ui| {
-                ui.heading(egui::RichText::new(title).color(theme::WARN));
-                ui.label(detail);
-                if ui.button("OK").clicked() {
-                    self.error = None;
-                }
-            });
-        }
-        let mut create = None;
-        let mut cancel_new = false;
-        if let Some(form) = self.new_form.as_mut() {
-            egui::Modal::new(egui::Id::unique("new terrain")).show(ctx, |ui| {
-                ui.heading("New terrain");
-                egui::Grid::new("new").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Width (X)");
-                    ui.add(egui::DragValue::new(&mut form.width).speed(4.0).suffix(" studs"));
-                    ui.end_row();
-                    ui.label("Length (Z)");
-                    ui.add(egui::DragValue::new(&mut form.length).speed(4.0).suffix(" studs"));
-                    ui.end_row();
-                    ui.label("Sample spacing");
-                    ui.add(egui::DragValue::new(&mut form.spacing).speed(0.25).suffix(" studs"));
-                    ui.end_row();
-                    ui.label("Content");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut form.content, Content::Flat, "Flat");
-                        ui.radio_value(&mut form.content, Content::Fixture, "Orientation test fixture");
-                    });
-                    ui.end_row();
-                    if form.content == Content::Flat {
-                        ui.label("Elevation");
-                        ui.add(egui::DragValue::new(&mut form.elevation).speed(0.5).suffix(" studs"));
-                        ui.end_row();
-                    }
-                });
-                let result = TerrainSpec::from_footprint(form.width, form.length, form.spacing).and_then(|spec| match form.content {
-                    Content::Flat => Heightfield::flat(spec, form.elevation).map(|_| spec),
-                    Content::Fixture => Ok(spec),
-                });
-                match &result {
-                    Ok(spec) => ui.label(
-                        egui::RichText::new(format!(
-                            "{} × {} samples · {:.1} MB height data",
-                            spec.columns,
-                            spec.rows,
-                            spec.sample_count() as f64 * 4.0 / 1e6
-                        ))
-                        .color(theme::TEXT_DIM),
-                    ),
-                    Err(e) => ui.label(egui::RichText::new(e.to_string()).color(theme::WARN)),
-                };
-                ui.label(
-                    egui::RichText::new("Prototype limit: 2…2048 samples per axis (not an edition limit).").small().color(theme::TEXT_DIM),
-                );
-                ui.horizontal(|ui| {
-                    let ok = result.is_ok();
-                    let b = ui.add_enabled(ok, egui::Button::new("Create"));
-                    let b = if let Err(e) = &result { b.on_disabled_hover_text(e.to_string()) } else { b };
-                    if b.clicked() {
-                        create = result.ok().map(|s| (s, form.content, form.elevation));
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel_new = true;
-                    }
-                });
-            });
-        }
-        if let Some((spec, content, elev)) = create {
-            let f = match content {
-                Content::Flat => Heightfield::flat(spec, elev).expect("validated"),
-                Content::Fixture => Self::fixture(spec),
-            };
-            self.replace_terrain(f, None);
-            self.new_form = None;
-        }
-        if cancel_new {
-            self.new_form = None;
-        }
-        let mut do_export = None;
-        let mut close_export = false;
-        let state = self.history.state_id();
-        if let Some(form) = self.export_form.as_mut() {
-            egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
-                ui.heading("Export heightmap");
-                ui.label(egui::RichText::new("16-bit grayscale PNG + JSON sidecar with dimensions, origin, axes and range").small().color(theme::TEXT_DIM));
-                egui::Grid::new("export").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Black (0) =");
-                    ui.add(egui::DragValue::new(&mut form.settings.min_height).speed(0.5).suffix(" studs").max_decimals(3));
-                    ui.end_row();
-                    ui.label("White (65535) =");
-                    ui.add(egui::DragValue::new(&mut form.settings.max_height).speed(0.5).suffix(" studs").max_decimals(3));
-                    ui.end_row();
-                });
-                if ui.button("Fit to terrain range").clicked() {
-                    form.settings = ExportSettings::from_data(&self.field);
-                }
-                let stale = form.cache.as_ref().is_none_or(|(s, id, _)| *s != form.settings || *id != state);
-                if stale {
-                    form.cache = Some((form.settings, state, analyze_export(&self.field, &form.settings)));
-                }
-                let report = form.cache.as_ref().unwrap().2.clone();
-                ui.separator();
-                match &report {
-                    Ok(r) => {
-                        let s = self.field.spec();
-                        egui::Grid::new("report").num_columns(2).show(ui, |ui| {
-                            ui.label("Image");
-                            ui.label(format!("{} × {} px, {} studs per pixel", r.width_px, r.height_px, s.spacing));
-                            ui.end_row();
-                            ui.label("Orientation");
-                            ui.label("row 0 = min Z (top), column 0 = min X (left)");
-                            ui.end_row();
-                            ui.label("Terrain range");
-                            ui.label(format!("{:.3} … {:.3} studs", r.data_min, r.data_max));
-                            ui.end_row();
-                            ui.label("Quantization");
-                            ui.label(format!("{:.6} studs/step (max error {:.6})", r.quantization_step, r.max_quantization_error));
-                            ui.end_row();
-                            ui.label("Clipping");
-                            let clipped = r.clipped_low + r.clipped_high;
-                            let c = if clipped > 0 { theme::WARN } else { theme::OK };
-                            ui.label(egui::RichText::new(format!("{} below, {} above range", r.clipped_low, r.clipped_high)).color(c));
-                            ui.end_row();
-                        });
-                        if s.spacing != 4.0 {
-                            ui.label(egui::RichText::new("Roblox documents 4 studs per heightmap pixel; this terrain uses a different spacing.").small().color(theme::WARN));
-                        }
-                    }
-                    Err(e) => {
-                        ui.label(egui::RichText::new(e).color(theme::WARN));
-                    }
-                }
-                ui.label(egui::RichText::new("Roblox import compatibility: UNVERIFIED — not yet tested in Roblox Studio.").small().color(theme::WARN));
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(report.is_ok() && self.job_running.is_none(), egui::Button::new("Export…")).clicked() {
-                        do_export = Some(form.settings);
-                    }
-                    if ui.button("Close").clicked() {
-                        close_export = true;
-                    }
-                });
-            });
-        }
-        if let Some(s) = do_export {
-            self.spawn_export(ctx, s);
-        }
-        if close_export {
-            self.export_form = None;
-        }
-    }
-
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.new_form.is_some() || self.export_form.is_some() {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.new_form = None;
-                self.export_form = None;
-            }
             return;
-        }
-        use egui::KeyboardShortcut as K;
-        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
-        let c = Modifiers::COMMAND;
-        let (save_as, save, redo1, redo2, undo, new, open, export) = ctx.input_mut(|i| {
-            (
-                i.consume_shortcut(&K::new(cs, Key::S)),
-                i.consume_shortcut(&K::new(c, Key::S)),
-                i.consume_shortcut(&K::new(cs, Key::Z)),
-                i.consume_shortcut(&K::new(c, Key::Y)),
-                i.consume_shortcut(&K::new(c, Key::Z)),
-                i.consume_shortcut(&K::new(c, Key::N)),
-                i.consume_shortcut(&K::new(c, Key::O)),
-                i.consume_shortcut(&K::new(c, Key::E)),
-            )
+        };
+        let (x0, z0) = s.sample_xz(r.x0, r.y0);
+        let (x1, z1) = s.sample_xz(r.x1 - 1, r.y1 - 1);
+        let (lo, hi) = (self.bounds.lo + s.origin[1], self.bounds.hi + s.origin[1]);
+        self.camera.frame(Vec3::new(x0, lo, z0), Vec3::new(x1, hi, z1), aspect);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_mask(&mut self, to_selection: bool, by_slope: bool, lo: f32, hi: f32, feather: f32, combine: MaskCombine) {
+        let comp = self.comp.clone();
+        let spacing = self.doc.spec.spacing;
+        let label = format!("{} from {}", if to_selection { "Selection" } else { "Protection" }, if by_slope { "slope" } else { "height" });
+        self.edit(&label, |d| {
+            let full = d.spec.full_rect();
+            if to_selection && !d.selection_active {
+                d.selection.fill(0.0);
+            }
+            let target = if to_selection { &mut d.selection } else { &mut d.protect };
+            target.update_rect(full, |i, j, v| {
+                let x = if by_slope { astraeus_core::document::slope_deg(&comp, i, j, spacing) } else { comp.get(i, j) };
+                *v = combine.apply(*v, astraeus_core::document::band(x, lo, hi, feather));
+            });
+            if to_selection {
+                d.selection_active = true;
+            }
         });
-        let idle = self.job_running.is_none() && self.stroke.is_none();
-        if idle && save_as {
-            self.spawn_save(ctx, true);
-        } else if idle && save {
-            self.spawn_save(ctx, false);
-        }
-        if redo1 || redo2 {
-            self.redo();
-        } else if undo {
-            self.undo();
-        }
-        if idle && new {
-            self.request(Pending::New);
-        }
-        if idle && open {
-            self.ctx = Some(ctx.clone());
-            self.request(Pending::Open);
-        }
-        if idle && export {
-            self.open_export();
-        }
-        let n = Modifiers::NONE;
-        let keys = ctx.input_mut(|i| {
-            [Key::Num1, Key::Num2, Key::Num3, Key::OpenBracket, Key::CloseBracket, Key::Minus, Key::Equals, Key::F, Key::T, Key::O, Key::G, Key::W, Key::E]
-                .map(|k| i.consume_key(n, k))
-        });
-        let [k1, k2, k3, rdn, rup, sdn, sup, f, t, o, g, w, e] = keys;
-        if self.stroke.is_none() {
-            if k1 {
-                self.tool = Tool::RaiseLower;
-            }
-            if k2 {
-                self.tool = Tool::Smooth;
-            }
-            if k3 {
-                self.tool = Tool::Flatten;
-            }
-        }
-        if rdn {
-            self.adjust_radius(1.0 / 1.15);
-        }
-        if rup {
-            self.adjust_radius(1.15);
-        }
-        if sdn {
-            self.adjust_strength(1.0 / 1.15);
-        }
-        if sup {
-            self.adjust_strength(1.15);
-        }
-        if f {
-            self.frame_terrain();
-        }
-        if t {
-            self.camera.top();
-        }
-        if o {
-            self.camera.ortho = !self.camera.ortho;
-        }
-        if g {
-            self.view.grid = !self.view.grid;
-        }
-        if w {
-            self.view.wireframe = !self.view.wireframe;
-        }
-        if e {
-            self.view.elevation_colors = !self.view.elevation_colors;
-        }
     }
 }
 
+/// Loads a PNG as normalised gray values (8/16-bit; colour images use the red channel).
+pub fn load_gray_png(p: &std::path::Path) -> Result<(String, u32, u32, Vec<f32>), String> {
+    let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND);
+    let mut rd = dec.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; rd.output_buffer_size().ok_or("image too large")?];
+    let info = rd.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let ch = info.color_type.samples();
+    let (w, h) = (info.width, info.height);
+    if w as u64 * h as u64 > 2048 * 2048 {
+        return Err("stamp images must be at most 2048 × 2048 pixels".into());
+    }
+    let sixteen = info.bit_depth == png::BitDepth::Sixteen;
+    let mut vals = Vec::with_capacity((w * h) as usize);
+    for k in 0..(w * h) as usize {
+        vals.push(if sixteen { u16::from_be_bytes([buf[k * ch * 2], buf[k * ch * 2 + 1]]) as f32 / 65535.0 } else { buf[k * ch] as f32 / 255.0 });
+    }
+    let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok((name, w, h, vals))
+}
+
 impl eframe::App for EditorApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "astraeus-settings", &self.settings);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let t0 = Instant::now();
-        self.ctx = Some(ctx.clone());
-        self.poll_jobs(&ctx);
-        if ctx.input(|i| i.viewport().close_requested()) && self.is_dirty() && !self.allow_close && self.script.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm = Some(Pending::Quit);
+        self.poll_jobs();
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if close && self.script.is_none() {
+            if self.is_dirty() && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.dialogs.confirm = Some(Command::Quit);
+            } else {
+                Self::clear_autosaves();
+            }
         }
-        self.shortcuts(&ctx);
-        if let Some(mut script) = self.script.take() {
-            script.before_frame(self, &ctx);
-            self.script = Some(script);
+        crate::dialogs::shortcuts(self, &ctx);
+        if let Some(mut s) = self.script.take() {
+            s.before_frame(self, &ctx);
+            self.script = Some(s);
         }
 
-        let bar = egui::Frame::new().fill(Color32::from_rgb(22, 23, 26)).inner_margin(egui::Margin::symmetric(8, 4));
-        egui::Panel::top("commands").frame(bar).exact_size(34.0).show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status").frame(bar).exact_size(26.0).show(ui, |ui| self.status_bar(ui));
-        let (mut left_open, mut right_open) = (self.left_open, self.right_open);
-        let side = egui::Frame::new().fill(Color32::from_rgb(27, 28, 31)).inner_margin(egui::Margin::symmetric(6, 4));
-        egui::Panel::left("tools").frame(side).resizable(false).exact_size(52.0).show_collapsible(ui, &mut left_open, |ui| self.tool_strip(ui));
-        self.left_open = left_open;
+        let bar = egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(8, 3));
+        egui::Panel::top("commands").frame(bar).exact_size(32.0).show(ui, |ui| crate::panels::top_bar(self, ui));
+        egui::Panel::bottom("status").frame(bar).exact_size(26.0).show(ui, |ui| crate::panels::status_bar(self, ui));
+        let side = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(5, 4));
+        let mut left = self.settings.left_panel;
+        egui::Panel::left("tools").frame(side).resizable(false).exact_size(58.0).show_collapsible(ui, &mut left, |ui| crate::panels::tool_strip(self, ui));
+        self.settings.left_panel = left;
+        let mut right = self.settings.right_panel;
         egui::Panel::right("properties")
             .frame(side.inner_margin(egui::Margin::symmetric(10, 6)))
             .resizable(true)
-            .default_size(270.0)
-            .size_range(220.0..=420.0)
-            .show_collapsible(ui, &mut right_open, |ui| self.properties(ui));
-        self.right_open = right_open;
-        egui::CentralPanel::no_frame().show(ui, |ui| self.viewport_ui(ui));
-        self.dialogs(&ctx);
+            .default_size(310.0)
+            .size_range(250.0..=560.0)
+            .show_collapsible(ui, &mut right, |ui| crate::panels::right_panel(self, ui));
+        self.settings.right_panel = right;
+        egui::CentralPanel::no_frame().show(ui, |ui| crate::viewport::viewport_ui(self, ui));
+        crate::dialogs::show(self, &ctx);
 
-        self.stats.end_frame(t0.elapsed().as_secs_f64() * 1000.0, ctx.input(|i| i.time), self.stroke.is_some());
-        if let Some(mut script) = self.script.take() {
-            if script.after_frame(self, &ctx) {
-                self.script = Some(script);
+        for c in std::mem::take(&mut self.pending) {
+            self.run(c);
+        }
+        // Commit slider/typing edits once the interaction has ended.
+        if self.live_edit.is_some() && !ctx.input(|i| i.pointer.any_down()) && ctx.memory(|m| m.focused().is_none()) {
+            let label = self.live_edit.take().unwrap();
+            self.commit(&label);
+        }
+        self.flush_gpu();
+        self.autosave_tick();
+        if !self.jobs.running.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        self.stats.end_frame(t0.elapsed().as_secs_f64() * 1000.0, 0.0, matches!(self.op, ActiveOp::Stroke(_)));
+        if let Some(mut s) = self.script.take() {
+            if s.after_frame(self, &ctx) {
+                self.script = Some(s);
             } else {
                 self.allow_close = true;
             }
             ctx.request_repaint();
-        }
-    }
-}
-
-fn strength_help(tool: Tool) -> &'static str {
-    match tool {
-        Tool::RaiseLower => "Studs per second at the brush centre (- and = adjust)",
-        Tool::Smooth => "Relaxation passes per second at the centre (- and = adjust)",
-        Tool::Flatten => "Share of the remaining height gap removed per second at the centre (- and = adjust)",
-    }
-}
-
-fn falloff_preview(ui: &mut egui::Ui, f: Falloff) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(220.0), 34.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 3.0, Color32::from_rgb(20, 21, 24));
-    let pts: Vec<Pos2> = (0..=48)
-        .map(|k| {
-            let t = k as f32 / 48.0; // -1..1 across the diameter
-            let x = t * 2.0 - 1.0;
-            let w = f.weight(x.abs());
-            pos2(rect.left() + t * rect.width(), rect.bottom() - 3.0 - w * (rect.height() - 6.0))
-        })
-        .collect();
-    p.add(egui::Shape::line(pts, UiStroke::new(1.5, theme::ACCENT)));
-}
-
-fn draw_tool_icon(p: &egui::Painter, r: egui::Rect, tool: Tool, col: Color32) {
-    let s = UiStroke::new(1.8, col);
-    let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
-    match tool {
-        Tool::RaiseLower => {
-            p.add(egui::Shape::line(vec![at(0.0, 0.9), at(0.32, 0.45), at(0.5, 0.62), at(0.72, 0.15), at(1.0, 0.9)], s));
-            p.line_segment([at(0.72, 0.15), at(0.72, -0.05)], UiStroke::new(1.2, col));
-        }
-        Tool::Smooth => {
-            let pts: Vec<Pos2> = (0..=24)
-                .map(|k| {
-                    let t = k as f32 / 24.0;
-                    at(t, 0.55 - 0.22 * (t * std::f32::consts::TAU).sin() * (1.0 - t))
-                })
-                .collect();
-            p.add(egui::Shape::line(pts, s));
-            p.line_segment([at(0.0, 0.9), at(1.0, 0.9)], UiStroke::new(1.0, col.gamma_multiply(0.5)));
-        }
-        Tool::Flatten => {
-            p.add(egui::Shape::line(vec![at(0.0, 0.9), at(0.22, 0.45), at(0.78, 0.45), at(1.0, 0.9)], s));
-            p.line_segment([at(0.1, 0.3), at(0.9, 0.3)], UiStroke::new(1.0, col.gamma_multiply(0.6)));
         }
     }
 }

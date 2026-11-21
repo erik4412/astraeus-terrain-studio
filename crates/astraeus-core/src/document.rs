@@ -65,6 +65,8 @@ pub enum LayerSource {
     Thermal { params: ThermalParams },
     Hydraulic { params: HydraulicParams },
     Merged,
+    /// Created by heightmap import; see `Document::imports`.
+    Imported { import_id: u64 },
 }
 
 impl LayerSource {
@@ -84,6 +86,7 @@ impl LayerSource {
             }
             LayerSource::Hydraulic { params: p } => format!("Hydraulic erosion · seed {} · {} droplets", p.seed, p.droplets),
             LayerSource::Merged => "Merged layers".into(),
+            LayerSource::Imported { import_id } => format!("Imported heightmap (record {import_id})"),
         }
     }
 }
@@ -98,6 +101,24 @@ pub struct Layer {
     pub delta: TiledRaster<f32>,
     pub mask: Option<TiledRaster<f32>>,
     pub source: LayerSource,
+}
+
+/// Provenance of one heightmap import, kept so it can be reproduced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportRecord {
+    pub id: u64,
+    pub source_path: String,
+    pub file_name: String,
+    pub file_bytes: u64,
+    pub file_crc32: u32,
+    pub format: String,
+    pub sample_type: String,
+    pub source_size: [u32; 2],
+    /// "new project", "base terrain" or "layer <id>".
+    pub target: String,
+    /// The full import settings, serialised as JSON by the importer.
+    pub settings_json: String,
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,6 +150,11 @@ pub struct Document {
     /// Water level relative to the datum (export metadata and preview only).
     pub water_level: Option<f32>,
     pub next_id: u64,
+    /// Stable identity used by exports (Worldforger packages, generated Luau).
+    pub project_id: String,
+    /// Incremented on every Worldforger package export.
+    pub export_revision: u64,
+    pub imports: Vec<ImportRecord>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -168,6 +194,9 @@ impl Document {
             meshes: vec![],
             water_level: None,
             next_id: 1,
+            project_id: new_project_id(),
+            export_revision: 0,
+            imports: vec![],
         };
         let id = d.add_layer("Sculpt", LayerSource::Sculpt, None);
         d.active_layer = id;
@@ -513,6 +542,17 @@ pub fn par_bands<T: Send>(rect: Rect, f: impl Fn(Rect) -> T + Sync) -> Vec<(Rect
         let hs: Vec<_> = bands.iter().map(|b| sc.spawn(move || (*b, f(*b)))).collect();
         hs.into_iter().map(|h| h.join().expect("evaluation thread panicked")).collect()
     })
+}
+
+/// A random 128-bit identifier (hex), from the OS-seeded hasher and the clock.
+pub fn new_project_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut a = std::collections::hash_map::RandomState::new().build_hasher();
+    a.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    a.write_u32(std::process::id());
+    let mut b = std::collections::hash_map::RandomState::new().build_hasher();
+    b.write_u64(a.finish());
+    format!("{:016x}{:016x}", a.finish(), b.finish())
 }
 
 pub fn slope_deg(h: &Heightfield, i: u32, j: u32, spacing: f32) -> f32 {

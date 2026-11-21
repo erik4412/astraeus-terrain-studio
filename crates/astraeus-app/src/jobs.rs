@@ -10,6 +10,10 @@ use astraeus_core::Document;
 use eframe::egui;
 use astraeus_core::ops::OperationSpec;
 use astraeus_project::ExportReport;
+use astraeus_project::decode::SourceImage;
+use astraeus_project::import::ImportResult;
+
+use crate::import_ui::{ImportMode, LayerContent};
 use astraeus_project::obj::MeshData;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +31,11 @@ pub enum Outcome {
     MeshLoaded { key: String, result: Result<MeshData, String> },
     StampFile { result: Result<(String, u32, u32, Vec<f32>), String> },
     Operation { purpose: OpPurpose, spec: OperationSpec, result: Result<Vec<f32>, String> },
+    ImportFile { mode: ImportMode, path: Option<PathBuf> },
+    ImportDecoded { result: Result<std::sync::Arc<SourceImage>, String> },
+    ImportDone { mode: ImportMode, content: LayerContent, name: String, result: Result<(ImportResult, String), String> },
+    PackageWritten { path: PathBuf, result: Result<u64, String> },
+    LuauWritten { path: PathBuf, result: Result<u64, String> },
     Cancelled,
 }
 

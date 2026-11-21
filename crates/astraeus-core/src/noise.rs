@@ -34,6 +34,8 @@ fn fade(t: f32) -> f32 {
 }
 
 /// Gradient noise in roughly [-1, 1].
+// The 0.7071 scale is part of the recorded noise definition; changing it would alter regenerated layers.
+#[allow(clippy::approx_constant)]
 pub fn perlin(x: f32, y: f32, seed: u32) -> f32 {
     let (xi, yi) = (x.floor(), y.floor());
     let (fx, fy) = (x - xi, y - yi);

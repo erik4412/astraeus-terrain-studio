@@ -492,7 +492,7 @@ impl Script {
                             && d.material_paint.to_vec() == app.doc.material_paint.to_vec()
                             && d.material_rules == app.doc.material_rules
                             && d.meshes == app.doc.meshes;
-                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 2 && same, format!("{saved:?}"));
+                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 3 && same, format!("{saved:?}"));
                         app.replace_document(d, Some(p), v);
                         let again = bits(&app.comp) == bits(&c);
                         self.check("reopened project evaluates identically in the editor", again, "");

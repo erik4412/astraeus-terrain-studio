@@ -62,6 +62,9 @@ pub fn top_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
             item(ui, "Save as…", Command::SaveAs, idle && !file_busy);
             item(ui, "Export for Roblox…", Command::Export, idle);
             ui.separator();
+            item(ui, "New project from heightmap…", Command::NewFromHeightmap, idle && !file_busy);
+            item(ui, "Import heightmap as layer…", Command::ImportHeightmapLayer, idle && !file_busy);
+            item(ui, "Replace base terrain from heightmap…", Command::ReplaceBaseFromHeightmap, idle && !file_busy);
             item(ui, "Import mesh (OBJ)…", Command::ImportMesh, idle && !file_busy);
             item(ui, "Load stamp image (PNG)…", Command::LoadStamp, !file_busy);
             ui.separator();

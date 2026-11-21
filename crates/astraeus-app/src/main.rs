@@ -4,6 +4,7 @@
 mod app;
 mod dialogs;
 mod interaction;
+mod import_ui;
 mod jobs;
 mod panels;
 mod script;

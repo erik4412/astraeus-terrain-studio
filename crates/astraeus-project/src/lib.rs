@@ -4,9 +4,13 @@
 //! deliberately separate from any future Worldforger interchange package.
 
 pub mod export;
+pub mod decode;
 pub mod format;
+pub mod import;
+pub mod luau;
 pub mod obj;
 pub mod project;
+pub mod wfg;
 
 pub use export::{ExportContext, ExportReport, ExportSettings, Resolution};
 pub use format::ProjectError;

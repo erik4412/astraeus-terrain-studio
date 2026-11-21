@@ -71,6 +71,9 @@ pub enum Command {
     Noise,
     Thermal,
     Hydraulic,
+    NewFromHeightmap,
+    ImportHeightmapLayer,
+    ReplaceBaseFromHeightmap,
     DeleteSelected,
     RadiusDown,
     RadiusUp,
@@ -139,6 +142,9 @@ pub fn commands() -> Vec<CommandInfo> {
         i(Command::Noise, "Procedural noise…", None),
         i(Command::Thermal, "Thermal erosion…", None),
         i(Command::Hydraulic, "Hydraulic erosion…", None),
+        i(Command::NewFromHeightmap, "New project from heightmap…", Some(K::new(cs, Key::O))),
+        i(Command::ImportHeightmapLayer, "Import heightmap as layer…", Some(K::new(cs, Key::L))),
+        i(Command::ReplaceBaseFromHeightmap, "Replace base terrain from heightmap…", None),
         i(Command::DeleteSelected, "Delete selected point / spline / object", Some(K::new(n, Key::Delete))),
         i(Command::RadiusDown, "Brush radius smaller", Some(K::new(n, Key::OpenBracket))),
         i(Command::RadiusUp, "Brush radius larger", Some(K::new(n, Key::CloseBracket))),
@@ -215,6 +221,7 @@ pub struct EditorApp {
     pub status: Option<(String, bool, f64)>,
     pub allow_close: bool,
     pub preview: Option<ProcPreview>,
+    pub import: Option<crate::import_ui::ImportDialog>,
     pub last_autosave: Instant,
     pub autosaved_state: u64,
     pub status_pf: PointerFrame,
@@ -299,6 +306,7 @@ impl EditorApp {
             status: None,
             allow_close: false,
             preview: None,
+            import: None,
             last_autosave: Instant::now(),
             autosaved_state: 0,
             status_pf: PointerFrame::default(),
@@ -740,6 +748,52 @@ impl EditorApp {
         });
     }
 
+    pub fn spawn_package_export(&mut self, plan: std::sync::Arc<astraeus_project::wfg::PackagePlan>) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Writing Worldforger package", false, move |_| {
+            let Some(mut path) = rfd::FileDialog::new().add_filter("Worldforger world package", &["wfgworld"]).set_file_name("world.wfgworld").save_file() else {
+                return Outcome::Cancelled;
+            };
+            if path.extension().is_none() {
+                path.set_extension("wfgworld");
+            }
+            let result = astraeus_project::wfg::write(&path, &plan).map_err(|e| e.to_string());
+            Outcome::PackageWritten { path, result }
+        });
+    }
+
+    pub fn package_written(&mut self, path: PathBuf, result: Result<u64, String>) {
+        match result {
+            Ok(n) => {
+                let rev = self.doc.export_revision + 1;
+                self.edit(&format!("Worldforger export revision {rev}"), |d| d.export_revision = rev);
+                self.dialogs.export = None;
+                self.notify(format!("Wrote {} ({:.2} MB, revision {rev})", path.display(), n as f64 / 1e6), false);
+            }
+            Err(e) => self.dialogs.error = Some(("Package export failed — no file was replaced".into(), e)),
+        }
+    }
+
+    pub fn spawn_luau_export(&mut self, l: std::sync::Arc<astraeus_project::luau::LuauExport>) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Writing Luau", false, move |_| {
+            let Some(mut path) = rfd::FileDialog::new().add_filter("Luau module", &["lua", "luau"]).set_file_name("AstraeusTerrain.lua").save_file() else {
+                return Outcome::Cancelled;
+            };
+            if path.extension().is_none() {
+                path.set_extension("lua");
+            }
+            let result = astraeus_project::format::save_bytes_atomically(&path, l.source.as_bytes(), |_| Ok(())).map(|_| l.source.len() as u64).map_err(|e| e.to_string());
+            Outcome::LuauWritten { path, result }
+        });
+    }
+
     fn autosave_tick(&mut self) {
         let interval = self.settings.autosave_minutes;
         if interval <= 0.0 || self.script.is_some() || self.preview.is_some() || !self.op.is_none() {
@@ -845,6 +899,18 @@ impl EditorApp {
                         self.tool = ToolId::Stamp;
                     }
                     Err(e) => self.notify(e, true),
+                },
+                Outcome::ImportFile { mode, path } => {
+                    if let Some(p) = path {
+                        self.import_file_chosen(mode, p);
+                    }
+                }
+                Outcome::ImportDecoded { result } => self.import_decoded(result),
+                Outcome::ImportDone { mode, content, name, result } => self.import_committed(mode, result, content, name),
+                Outcome::PackageWritten { path, result } => self.package_written(path, result),
+                Outcome::LuauWritten { path, result } => match result {
+                    Ok(n) => self.notify(format!("Wrote generated Luau {} ({} KB)", path.display(), n / 1024), false),
+                    Err(e) => self.dialogs.error = Some(("Luau export failed".into(), e)),
                 },
                 Outcome::Operation { purpose, spec, result } => match result {
                     Ok(delta) => self.apply_op_result(purpose, spec, delta),
@@ -1091,6 +1157,13 @@ impl EditorApp {
             }
             Command::Noise => self.dialogs.open_operation(OperationSpec::Noise { params: Default::default(), scope: Scope::WholeTerrain }, None),
             Command::Thermal => self.dialogs.open_operation(OperationSpec::Thermal { params: Default::default(), scope: Scope::WholeTerrain }, None),
+            Command::NewFromHeightmap => {
+                if !busy_op && self.guard_unsaved(Command::NewFromHeightmap) {
+                    self.start_import(crate::import_ui::ImportMode::NewProject);
+                }
+            }
+            Command::ImportHeightmapLayer => self.start_import(crate::import_ui::ImportMode::Layer),
+            Command::ReplaceBaseFromHeightmap => self.start_import(crate::import_ui::ImportMode::ReplaceBase),
             Command::Hydraulic => self.dialogs.open_operation(OperationSpec::Hydraulic { params: Default::default(), scope: Scope::WholeTerrain }, None),
             Command::DeleteSelected => self.delete_selected(),
             Command::RadiusDown => self.adjust_radius(1.0 / 1.15),
@@ -1263,6 +1336,7 @@ impl eframe::App for EditorApp {
                 Self::clear_autosaves();
             }
         }
+        self.dialogs.import_open = self.import.is_some();
         crate::dialogs::shortcuts(self, &ctx);
         if let Some(mut s) = self.script.take() {
             s.before_frame(self, &ctx);
@@ -1286,6 +1360,7 @@ impl eframe::App for EditorApp {
         self.settings.right_panel = right;
         egui::CentralPanel::no_frame().show(ui, |ui| crate::viewport::viewport_ui(self, ui));
         crate::dialogs::show(self, &ctx);
+        crate::import_ui::show(self, &ctx);
 
         for c in std::mem::take(&mut self.pending) {
             self.run(c);

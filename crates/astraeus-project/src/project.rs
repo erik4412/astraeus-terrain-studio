@@ -1,9 +1,10 @@
-//! Project container version 2: the full editable [`Document`].
+//! Project container version 3: the full editable [`Document`] (v3 adds project ID,
+//! export revision and heightmap import provenance to the v2 manifest).
 //!
 //! Layout (integers little-endian):
 //! ```text
 //! 16 bytes  magic "ASTRAEUS-PROJECT"
-//! u32       container version (2)
+//! u32       container version (2 or 3)
 //! u32       manifest length N (≤ 16 MiB)
 //! N bytes   manifest, UTF-8 JSON
 //! u32       CRC-32 of the manifest
@@ -13,7 +14,8 @@
 //! the blob (f32 little-endian or u8, row-major, row 0 = min Z) with its own
 //! CRC-32. Chunks must lie inside the blob and the blob must end exactly at
 //! the last chunk. Version 1 files (base heights only) are read and migrated
-//! to a document with one empty sculpt layer; saving always writes version 2.
+//! to a document with one empty sculpt layer; version 2 reads with a new project ID;
+//! saving always writes version 3.
 
 use std::path::Path;
 
@@ -24,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::{self, MAGIC, ProjectError, save_bytes_atomically};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAX_MANIFEST: usize = 16 << 20;
 const MAX_LAYERS: usize = 256;
 
@@ -84,6 +86,12 @@ struct Manifest {
     meshes: Vec<MeshObject>,
     water_level: Option<f32>,
     next_id: u64,
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    export_revision: u64,
+    #[serde(default)]
+    imports: Vec<astraeus_core::document::ImportRecord>,
 }
 
 const FORMAT_NAME: &str = "astraeus-terrain-project";
@@ -172,6 +180,9 @@ pub fn encode_document(doc: &Document) -> Vec<u8> {
         meshes: doc.meshes.clone(),
         water_level: doc.water_level,
         next_id: doc.next_id,
+        project_id: doc.project_id.clone(),
+        export_revision: doc.export_revision,
+        imports: doc.imports.clone(),
     };
     let json = serde_json::to_vec_pretty(&manifest).expect("manifest serialises");
     let mut out = Vec::with_capacity(32 + json.len() + blob.0.len());
@@ -199,7 +210,7 @@ pub fn decode_document(bytes: &[u8]) -> Result<(Document, u32), ProjectError> {
             let h = format::decode_project(bytes)?;
             Ok((Document::from_base(&h), 1))
         }
-        2 => decode_v2(bytes).map(|d| (d, 2)),
+        2 | 3 => decode_v2(bytes).map(|d| (d, version)),
         v => Err(ProjectError::UnsupportedVersion(v)),
     }
 }
@@ -219,7 +230,7 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
     }
     let blob = &bytes[end + 4..];
     let m: Manifest = serde_json::from_slice(json).map_err(|e| bad(format!("manifest: {e}")))?;
-    if m.format != FORMAT_NAME || m.format_version != VERSION {
+    if m.format != FORMAT_NAME || !(2..=VERSION).contains(&m.format_version) {
         return Err(bad("manifest format identifier mismatch"));
     }
     let t = &m.terrain;
@@ -330,6 +341,9 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
         meshes: m.meshes,
         water_level: m.water_level,
         next_id: m.next_id,
+        project_id: if m.project_id.is_empty() { astraeus_core::document::new_project_id() } else { m.project_id },
+        export_revision: m.export_revision,
+        imports: m.imports,
     })
 }
 
@@ -411,6 +425,19 @@ mod tests {
             visible: true,
         });
         d.water_level = Some(12.5);
+        d.imports.push(astraeus_core::document::ImportRecord {
+            id: 99,
+            source_path: "C:/maps/dem.tif".into(),
+            file_name: "dem.tif".into(),
+            file_bytes: 1234,
+            file_crc32: 0xDEADBEEF,
+            format: "TIFF".into(),
+            sample_type: "float 32-bit".into(),
+            source_size: [64, 48],
+            target: "layer 3".into(),
+            settings_json: "{}".into(),
+            summary: "test".into(),
+        });
         d
     }
 
@@ -422,7 +449,8 @@ mod tests {
     fn v2_round_trip_preserves_everything() {
         let d = rich_doc();
         let (e, v) = decode_document(&encode_document(&d)).ok().unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
+        assert_eq!((d.project_id.clone(), d.imports.clone()), (e.project_id.clone(), e.imports.clone()));
         assert_eq!(bits(&d), bits(&e));
         assert_eq!(d.base.to_vec(), e.base.to_vec());
         assert_eq!(d.layers.len(), e.layers.len());
@@ -464,7 +492,7 @@ mod tests {
             cases.push((name, b));
         }
         let mut v3 = good.clone();
-        v3[16] = 3;
+        v3[16] = 4;
         cases.push(("future version", v3));
         for (name, b) in cases {
             assert!(decode_document(&b).is_err(), "{name} accepted");

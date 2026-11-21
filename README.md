@@ -23,7 +23,7 @@ winget install --id Rustlang.Rustup -e
 cargo build --release --locked
 ```
 
-Output: `target\release\astraeus-terrain-studio.exe` (the reviewed 0.2 build is copied to `diststraeus-terrain-studio-0.2.exe`).
+Output: `target\release\astraeus-terrain-studio.exe` (the reviewed 0.2 build is copied to `dist\astraeus-terrain-studio-0.2.exe`).
 
 ```powershell
 cargo test --workspace --release --locked

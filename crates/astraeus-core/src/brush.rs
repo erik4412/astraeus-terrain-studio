@@ -292,9 +292,7 @@ pub fn terrace_target(h: f32, step: f32, offset: f32, riser: f32) -> f32 {
     let base = q.floor();
     let f = q - base;
     let flat = 1.0 - riser.clamp(0.0, 1.0);
-    let rise = if riser <= 0.0 {
-        0.0
-    } else if f <= flat {
+    let rise = if riser <= 0.0 || f <= flat {
         0.0
     } else {
         let t = (f - flat) / riser;

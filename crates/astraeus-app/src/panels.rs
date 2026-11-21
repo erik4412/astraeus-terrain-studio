@@ -327,13 +327,12 @@ pub fn status_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
                 ui.label(format!("{}… {:.0} s", j.label, j.started.elapsed().as_secs_f32()));
             }
-            if let Some((msg, err, until)) = &app.status {
-                if ui.ctx().input(|i| i.time) < *until {
+            if let Some((msg, err, until)) = &app.status
+                && ui.ctx().input(|i| i.time) < *until {
                     ui.separator();
                     let short: String = if msg.chars().count() > 90 { format!("{}…", msg.chars().take(89).collect::<String>()) } else { msg.clone() };
                     ui.label(RichText::new(short).color(if *err { theme::WARN } else { theme::OK })).on_hover_text(msg.as_str());
                 }
-            }
         });
     });
 }
@@ -448,12 +447,11 @@ fn sculpt_props(app: &mut EditorApp, ui: &mut egui::Ui, t: Tool) {
         ui.radio_value(&mut app.brush.flatten_mode, FlattenTarget::Fixed, "Fixed elevation (Ctrl+click samples)");
         ui.horizontal(|ui| {
             ui.add_enabled(app.brush.flatten_mode == FlattenTarget::Fixed, egui::DragValue::new(&mut app.brush.flatten_elevation).speed(0.1).suffix(" studs").max_decimals(3));
-            if ui.add_enabled(app.hover.is_some(), egui::Button::new("Sample")).clicked() {
-                if let Some(p) = app.hover {
+            if ui.add_enabled(app.hover.is_some(), egui::Button::new("Sample")).clicked()
+                && let Some(p) = app.hover {
                     app.brush.flatten_elevation = p.y - app.doc.spec.origin[1];
                     app.brush.flatten_mode = FlattenTarget::Fixed;
                 }
-            }
         });
         ui.label(RichText::new("The teal disc and white contour show the target before you apply it.").small().color(theme::TEXT_DIM));
     }
@@ -788,7 +786,6 @@ fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.selected_spline = None;
             app.selected_point = None;
             app.edit("Delete spline", |d| d.splines.retain(|s| s.id != sid));
-            return;
         }
     });
     if edited != sp && edited.validate().is_ok() {
@@ -992,11 +989,10 @@ fn object_props(app: &mut EditorApp, ui: &mut egui::Ui) {
     });
     ui.checkbox(&mut e.visible, "Visible");
     ui.horizontal(|ui| {
-        if ui.button("Snap to terrain").clicked() {
-            if let Some(h) = app.comp_height_world(e.position[0], e.position[2]) {
+        if ui.button("Snap to terrain").clicked()
+            && let Some(h) = app.comp_height_world(e.position[0], e.position[2]) {
                 e.position[1] = h;
             }
-        }
         if ui.button("Delete").clicked() {
             app.request(Command::DeleteSelected);
         }
@@ -1140,11 +1136,10 @@ fn layers(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         });
     }
-    if let Some(id) = set_active {
-        if id != app.doc.active_layer {
+    if let Some(id) = set_active
+        && id != app.doc.active_layer {
             app.edit("Select layer", |d| d.active_layer = id);
         }
-    }
     if let Some((id, label, e)) = change {
         let structural = label != "Edit layer";
         let f = move |d: &mut astraeus_core::Document| {

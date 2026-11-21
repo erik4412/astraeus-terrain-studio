@@ -78,6 +78,9 @@ impl Dialogs {
 }
 
 pub fn shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
+    if app.script.is_some() {
+        return; // scripted runs ignore real keyboard input
+    }
     if ctx.egui_wants_keyboard_input() || app.dialogs.blocks_viewport() {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             let d = &mut app.dialogs;
@@ -92,11 +95,10 @@ pub fn shortcuts(app: &mut EditorApp, ctx: &egui::Context) {
     let mut fired = vec![];
     ctx.input_mut(|i| {
         for c in &list {
-            if let Some(s) = &c.shortcut {
-                if i.consume_shortcut(s) {
+            if let Some(s) = &c.shortcut
+                && i.consume_shortcut(s) {
                     fired.push(c.cmd.clone());
                 }
-            }
         }
     });
     for c in fired {

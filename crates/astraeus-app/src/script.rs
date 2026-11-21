@@ -109,6 +109,7 @@ pub struct Script {
     started: bool,
     checks: Vec<(String, bool, String)>,
     frames: Vec<(&'static str, f64, f64, f64)>,
+    worst: Vec<(f64, &'static str, u32)>,
     initial: Vec<u32>,
     protected_before: Vec<(u32, u32, u32)>,
     pending_pos: Option<[f32; 2]>,
@@ -132,6 +133,7 @@ impl Script {
             started: false,
             checks: vec![],
             frames: vec![],
+            worst: vec![],
             initial: vec![],
             protected_before: vec![],
             pending_pos: None,
@@ -388,11 +390,10 @@ impl Script {
                 app.ramp.falloff = 20.0 * sc;
             }
             "apply ramp" => {
-                if let Some(start) = app.ramp.start {
-                    if let Some(e) = app.ramp.end.as_mut() {
+                if let Some(start) = app.ramp.start
+                    && let Some(e) = app.ramp.end.as_mut() {
                         e[2] = start[2] + 40.0;
                     }
-                }
                 app.run(crate::app::Command::ApplyRamp);
                 self.last_label(app, "Ramp");
                 let (a, b) = (RAMP[0], RAMP[1]);
@@ -517,12 +518,15 @@ impl Script {
     /// Returns false when finished.
     pub fn after_frame(&mut self, app: &mut EditorApp, ctx: &egui::Context) -> bool {
         let st = &app.stats;
-        let phase = self.steps.get(self.step).map_or("other", |s| match s.input {
+        let phase = if self.frame == 0 { "step setup (test harness)" } else { self.steps.get(self.step).map_or("other", |s| match s.input {
             Input::Stroke { .. } => "sculpt",
             Input::Orbit | Input::Pan | Input::Zoom => "navigate",
             _ => "other",
-        });
+        }) };
         self.frames.push((phase, st.last_interval, st.last_cpu, st.last_brush + st.last_upload));
+        if let Some(step) = self.steps.get(self.step) {
+            self.worst.push((st.last_cpu, step.name, self.frame));
+        }
         if let crate::viewport::ActiveOp::Stroke(s) = &app.op {
             self.dabs = self.dabs.max(s.stroke.dab_count());
         }
@@ -587,6 +591,10 @@ impl Script {
             })
         };
         let s = app.doc.spec;
+        let mut w = self.worst.clone();
+        w.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        w.truncate(12);
+        let worst: Vec<Value> = w.iter().map(|(c, n, f)| json!({ "cpu_ms": c, "step": n, "frame": f })).collect();
         let report = json!({
             "adapter": app.stats.adapter,
             "backend": app.stats.backend,
@@ -595,9 +603,10 @@ impl Script {
             "splines": app.doc.splines.len(),
             "history_bytes": app.history.byte_size(),
             "max_dabs_in_one_stroke": self.dabs,
+            "worst_cpu_frames": worst,
             "checks": self.checks.iter().map(|(n, ok, d)| json!({ "name": n, "pass": ok, "detail": d })).collect::<Vec<_>>(),
             "all_pass": self.checks.iter().all(|c| c.1),
-            "phases": { "navigate": phase("navigate"), "sculpt": phase("sculpt"), "other": phase("other") },
+            "phases": { "navigate": phase("navigate"), "sculpt": phase("sculpt"), "other": phase("other"), "setup": phase("step setup (test harness)") },
         });
         let _ = std::fs::write(self.dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap());
     }

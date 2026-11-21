@@ -29,7 +29,9 @@ fn main() -> eframe::Result {
             .with_title("Astraeus Terrain Studio")
             .with_app_id("astraeus-terrain-studio")
             .with_inner_size([1600.0, 960.0])
-            .with_min_inner_size([960.0, 600.0]),
+            .with_min_inner_size([960.0, 600.0])
+            // The self-test must never take keyboard focus from whatever the user is doing.
+            .with_active(script.is_none()),
         renderer: eframe::Renderer::Wgpu,
         // The self-test must not read or write the user's saved layout.
         persist_window: script.is_none(),

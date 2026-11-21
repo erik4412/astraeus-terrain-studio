@@ -1,108 +1,130 @@
-# Astraeus Terrain Studio — prototype 0.1
+# Astraeus Terrain Studio — editor 0.2
 
-Native Windows heightmap sculptor for Roblox terrain. Rust + wgpu + winit + egui
-(egui/winit/wgpu integrated through `eframe` 0.37, which shares one wgpu device
-between the 3D viewport and the UI).
+Native Windows terrain editor for Roblox: layered nondestructive sculpting,
+masks, editable road/river splines, Roblox material painting, procedural
+noise and erosion, supporting meshes, and Roblox heightmap + colormap export.
+Rust + wgpu + winit + egui (integrated through `eframe` 0.37, which shares one
+wgpu device between the viewport and the UI).
 
 Project records, decisions, test evidence and limitations live in the Obsidian
-vault `C:\Users\Erik\Desktop\Astraeus` (Implementation Log, Engineering/Work log).
+vault `C:\Users\Erik\Desktop\Astraeus` (see `Engineering/Editor 0.2 build and test report`).
 
 ## Build (reproducible)
 
-Requirements (as used for the recorded build on 2026-11-21):
+Requirements (as used for the recorded build):
 
 - Windows 10/11 x64
-- Visual Studio 2022 (Community or Build Tools) with **MSVC v143 x64/x86 build tools**
-  (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`, tested 14.44.35207) and the
-  **Windows 11 SDK 10.0.26100** (`Microsoft.VisualStudio.Component.Windows11SDK.26100`)
-- rustup; the toolchain is pinned to Rust **1.100.0** by `rust-toolchain.toml` and installs automatically
+- Visual Studio 2022 (Community or Build Tools) with **MSVC v143 x64/x86 build tools** (tested 14.44.35207)
+  and the **Windows 11 SDK 10.0.26100**
+- rustup; the toolchain is pinned to Rust **1.100.0** by `rust-toolchain.toml`
 
 ```powershell
 winget install --id Rustlang.Rustup -e
 cargo build --release --locked
 ```
 
-Output: `target\release\astraeus-terrain-studio.exe` (a copy of the reviewed build is in `dist\`).
-`--locked` uses the committed `Cargo.lock` exactly.
-
-Tests:
+Output: `target\release\astraeus-terrain-studio.exe` (the reviewed build is copied to `dist\`).
 
 ```powershell
 cargo test --workspace --release --locked
 ```
 
-In-app acceptance run (opens the real window, drives it with synthetic input for
-~14 s, writes `report.json`, a saved project and exports, then closes):
+End-to-end demonstration in the real window (opens unfocused, ignores the
+keyboard, drives the editor with synthetic pointer input for ~25–35 s, then
+writes `report.json`, `demo.astraeus` and a full Roblox export):
 
 ```powershell
-.\target\release\astraeus-terrain-studio.exe --self-test C:\temp\astraeus-selftest --samples 256
-python -I tools\verify_export.py C:\temp\astraeus-selftest
+.\target\release\astraeus-terrain-studio.exe --self-test C:\temp\astraeus-demo --samples 512
+python -I tools\verify_export.py C:\temp\astraeus-demo
 ```
 
-`verify_export.py` (Python 3 + Pillow + NumPy) decodes the PNGs and parses the
-project file without using any Astraeus code.
+`verify_export.py` (Python 3 + Pillow + NumPy) checks the PNGs, colormap colours
+and project container without any Astraeus code.
 
-Opening a project: `astraeus-terrain-studio.exe path\to\terrain.astraeus`, or **Open** (Ctrl+O).
+## Workspace
+
+- **Top bar**: File / Edit / View / Terrain / Help menus, undo/redo, shading
+  modes (Shaded, Elevation, Slope, Material), Wire, Contours, Roblox preview,
+  command palette (Ctrl+K), project name with `*` for unsaved changes.
+- **Tool strip** (left, collapsible) grouped as Sculpt, Select, Splines,
+  Materials, Objects; tooltips describe each tool, its modifiers and what it changes.
+- **Right panel** (resizable, collapsible): context properties for the active
+  tool; View, Terrain, History and Performance sections; Layers and Scene below.
+- **Status bar**: dimensions, cursor position/elevation, brush, background jobs
+  with progress and Cancel, messages, fps/CPU.
+- Settings (Ctrl+,): navigation scheme, orbit around the cursor point, zoom
+  speed/inversion, interface scale, autosave interval, undo memory budget.
+  Settings, panel visibility and recent projects persist between sessions.
 
 ## Controls
 
 | Action | Input |
 |---|---|
-| Orbit | Middle drag · Alt+Left drag |
-| Pan | Shift+Middle drag · Right drag · Alt+Shift+Left drag |
-| Zoom (about the cursor) | Wheel |
-| Frame terrain / Top view / Ortho toggle | F / T / O |
-| Grid / Wireframe / Elevation colours | G / W / E |
-| Sculpt | Left drag |
-| Temporary Smooth | Hold Shift when starting a stroke |
-| Invert Raise/Lower | Hold Ctrl when starting a stroke |
-| Sample flatten elevation | Ctrl+click (Flatten tool) |
-| Cancel the active stroke | Esc (also on window focus loss) |
-| Tools | 1 Raise/Lower · 2 Smooth · 3 Flatten |
-| Radius / strength | `[` `]` / `-` `=` (×1.15 per press) or type values in Properties |
-| Undo / Redo | Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y |
-| New / Open / Save / Save As / Export | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+E |
+| Orbit | Middle drag (or Right drag in the "Right-drag orbit" scheme) · Alt+Left drag |
+| Pan | Shift+Middle / Right drag · Alt+Shift+Left drag |
+| Zoom at cursor | Wheel |
+| Frame terrain / selection | F / Shift+F |
+| Top / front / side view, ortho | T / H / J, O |
+| Shading modes | Alt+1 … Alt+4 |
+| Grid, wireframe, contours, Roblox preview | G, W, L, U |
+| Tools | 1–9 sculpt tools, X rect select, B brush select, P protection, R road, V river, M material, Q objects |
+| Temporary smooth / invert | Shift / Ctrl at stroke start |
+| Cancel current operation | Esc |
+| Radius / strength | `[` `]` / `-` `=` |
+| Undo / redo | Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y |
+| Command palette, shortcuts | Ctrl+K, F1 |
 
-Navigation input is never interpreted as sculpting: strokes start only from a left
-press over the viewport with no other mouse button held and Alt released; while a
-stroke runs, navigation is ignored.
+## Tools
 
-## Units and conventions
+| Tool | Operation | Units | Ctrl |
+|---|---|---|---|
+| Raise/Lower | Δ = rate·dt·w | studs/s | lower |
+| Smooth | toward box mean, 1 − e^(−rate·dt·w) | passes/s | — |
+| Flatten | toward target T, 1 − (1−p)^(dt·w) | % of gap/s | Ctrl+click samples T |
+| Clay | build to plane mean + depth | studs/s, depth studs | dig |
+| Scrape | shave to plane = mean | studs/s | fill |
+| Terrace | toward continuous terrace profile | % of gap/s, step studs | — |
+| Noise | rate·dt·w·fbm(x,z) | studs/s, feature studs | invert |
+| Ramp | two clicks + Apply: linear ramp, capsule footprint | width/falloff studs | — |
+| Stamp | click: intensity × stamp(rotated, scaled) | studs | subtract |
 
-- Studs. +Y up, columns along +X, rows along +Z. Cell-centre samples: sample (i, j) sits at
-  `origin + ((i + 0.5)·spacing, (j + 0.5)·spacing)`; footprint = samples × spacing.
-- Brush strength: Raise/Lower in **studs per second** at the centre; Smooth in
-  **relaxation passes per second**; Flatten in **% of the remaining gap removed per second**.
-  Falloff scales strength by distance (Smooth, Linear, Sphere, Constant).
-- Strokes are sampled by distance (dab every 10 % of the radius) and time (at least every
-  1/120 s while held); each dab applies the elapsed time, so results do not depend on input
-  event rate. One stroke = one undo entry.
+Every sculpt tool writes into the **active layer**; hidden or transparent
+layers refuse edits. One stroke/click = one undo step. Edit weight =
+falloff × selection (if any) × (1 − protection), so protected terrain is never
+changed. Strokes are sampled by distance and time, so results are independent
+of input rate.
+
+## Layers, masks, splines, materials
+
+- Composition per sample: `h = base; for each visible layer: h += opacity · mask · f(delta)`
+  with f = identity (Add), max(d,0) (Raise only) or min(d,0) (Lower only); then
+  enabled splines in order; clamp. Merge down and Bake are explicit commands.
+- Masks: protection (painted or generated from height/slope), selection
+  (rectangle with feather, brush, invert/all/none), per-layer masks.
+  Generated masks combine by Replace / Add (max) / Subtract (min(old, 1−new)) / Intersect (min).
+- Splines: roads grade the terrain to their profile across width + shoulder;
+  rivers carve a parabolic channel below the water surface and only lower terrain.
+  Steep grades, tight bends and uphill river segments are highlighted.
+  Splines stay editable until baked into a layer.
+- Materials: painted override → first matching rule (elevation, slope, mask) → default.
+  Colormap export uses the Roblox colour key from the official docs.
+
+## Files
+
+- `.astraeus` container v2: manifest (layers, splines, rules, meshes, water
+  level) + CRC-checked raster chunks (constants stored compactly). v1
+  prototype files are read and migrated. Saves are validated before replacing
+  the previous file; autosave checkpoints go to `%LOCALAPPDATA%\Astraeus Terrain Studio\autosave`.
+- Export: `<name>.png` (16-bit gray), `<name>_colormap.png` (RGB, exact key colours),
+  `<name>.png.json` (metadata v2), `<name>_IMPORT.txt` (Studio steps, region
+  Position/Size, caveats). Roblox absolute placement is not yet verified.
+- Meshes: Wavefront OBJ (v/f), references stored by path; missing files are reported.
 
 ## Crates
 
 | Crate | Responsibility |
 |---|---|
-| `astraeus-core` | Float32 heightfield, validation, brushes, strokes (sampling, capture, cancel), history, dirty rects. No GPU/UI. |
-| `astraeus-project` | `.astraeus` container (versioned manifest + f32 LE raster + CRC-32, atomic save), 16-bit PNG export + JSON sidecar |
-| `astraeus-render` | wgpu terrain renderer (height texture + implicit grid, partial uploads, MSAA offscreen target), orbit camera, CPU picking |
-| `astraeus-app` | Window, egui workspace, input state machine, commands, background file jobs, self-test |
-
-## File formats
-
-`.astraeus` (container v1): `"ASTRAEUS-PROJECT"` · u32 version · u32 manifest length · JSON
-manifest · u32 manifest CRC-32 · raw little-endian f32 raster (length and CRC-32 in the
-manifest). Dimensions are validated before allocation; truncation, trailing bytes, checksum
-mismatch, non-finite heights and unknown conventions are rejected. Saves write a temporary
-sibling, re-read and validate it, then rename over the destination.
-
-Heightmap export: 16-bit grayscale PNG, `value = round(clamp((h − min)/(max − min), 0, 1)·65535)`,
-image row 0 = min-Z edge, column 0 = min-X edge, plus `<name>.png.json` with dimensions,
-spacing, origin, axes, sample convention, elevation range, clipping and quantization.
-**Roblox import compatibility is unverified** until tested in Studio.
-
-## Known limitations (prototype)
-
-See the vault's Implementation Log for the authoritative list. Highlights: one contiguous
-raster up to 2048 samples per axis (prototype guard, not an edition limit); count-based undo
-cap (200 entries); no material painting, colormap, Roblox preview, layers or splines yet;
-Roblox import not tested; brush strength is not pressure-sensitive.
+| `astraeus-core` | Tiled copy-on-write rasters, document/layers/masks, brushes, strokes, splines, materials, noise, erosion, stamps, operations (AI-ready specs), entitlements, snapshot history |
+| `astraeus-project` | Project format v1/v2, Roblox export, OBJ loader |
+| `astraeus-render` | wgpu renderer (height/material/mask textures, inspection modes, overlays, water, meshes, reversed-Z), camera, picking |
+| `astraeus-app` | Window, workspace, tools, commands, jobs, autosave, dialogs, self-test |

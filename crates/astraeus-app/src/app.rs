@@ -1143,11 +1143,10 @@ impl EditorApp {
         match (self.tool, self.selected_spline, self.selected_point) {
             (ToolId::Road | ToolId::River, Some(sid), Some(pi)) => {
                 self.edit("Delete control point", |d| {
-                    if let Some(s) = d.splines.iter_mut().find(|s| s.id == sid) {
-                        if pi < s.points.len() {
+                    if let Some(s) = d.splines.iter_mut().find(|s| s.id == sid)
+                        && pi < s.points.len() {
                             s.points.remove(pi);
                         }
-                    }
                 });
                 self.selected_point = None;
             }

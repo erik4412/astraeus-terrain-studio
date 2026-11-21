@@ -104,11 +104,10 @@ impl Spline {
         if !(a.is_finite() && a > 0.0 && a <= 4096.0 && b.is_finite() && (0.0..=4096.0).contains(&b)) {
             return Err("width must be 0–4096 studs and falloff 0–4096 studs".into());
         }
-        if let SplineKind::River(r) = self.kind {
-            if !(r.depth.is_finite() && (0.0..=1000.0).contains(&r.depth)) {
+        if let SplineKind::River(r) = self.kind
+            && !(r.depth.is_finite() && (0.0..=1000.0).contains(&r.depth)) {
                 return Err("river depth must be 0–1000 studs".into());
             }
-        }
         Ok(())
     }
 
@@ -249,11 +248,10 @@ impl Spline {
             if run > 1e-3 {
                 let g = rise.abs() / run * 100.0;
                 d.max_grade_pct = d.max_grade_pct.max(g);
-                if let SplineKind::Road(r) = self.kind {
-                    if g > r.max_grade_pct {
+                if let SplineKind::Road(r) = self.kind
+                    && g > r.max_grade_pct {
                         d.issues.push((s, IssueKind::SteepGrade));
                     }
-                }
             }
             if matches!(self.kind, SplineKind::River(_)) && rise > 1e-3 {
                 d.issues.push((s, IssueKind::Uphill));
@@ -266,11 +264,10 @@ impl Spline {
                 let (a, b, c) = (pl[k - gap], pl[k], pl[k + gap]);
                 let r = circumradius([a[0], a[1]], [b[0], b[1]], [c[0], c[1]]);
                 d.min_radius = d.min_radius.min(r);
-                if let SplineKind::Road(rp) = self.kind {
-                    if r < rp.min_radius {
+                if let SplineKind::Road(rp) = self.kind
+                    && r < rp.min_radius {
                         d.issues.push((k, IssueKind::TightBend));
                     }
-                }
             }
         }
         d

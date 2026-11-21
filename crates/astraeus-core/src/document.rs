@@ -297,12 +297,19 @@ impl Document {
         }
     }
 
-    /// Recomputes the composite for `rect` (layers, then splines).
+    /// Recomputes the composite for `rect` (layers, then splines). Large regions
+    /// are split into row bands evaluated in parallel; the result is identical.
     pub fn evaluate(&self, rect: Rect, out: &mut Heightfield, polylines: &[(u64, Vec<[f32; 3]>)]) {
         let rect = rect.intersect(self.spec.full_rect());
         if rect.is_empty() {
             return;
         }
+        for (b, v) in par_bands(rect, |b| self.evaluate_values(b, polylines)) {
+            out.write_rect(b, &v);
+        }
+    }
+
+    fn evaluate_values(&self, rect: Rect, polylines: &[(u64, Vec<[f32; 3]>)]) -> Vec<f32> {
         let mut buf = Vec::new();
         self.compose_layers(rect, &mut buf);
         let mut prot: Option<Vec<f32>> = None;
@@ -323,7 +330,7 @@ impl Document {
         for v in &mut buf {
             *v = if v.is_finite() { v.clamp(-MAX_ABS_COORD, MAX_ABS_COORD) } else { 0.0 };
         }
-        out.write_rect(rect, &buf);
+        buf
     }
 
     /// Full composite.
@@ -386,9 +393,16 @@ impl Document {
         (x0 < x1).then_some(Rect { x0, y0, x1, y1 })
     }
 
-    /// Resolved material indices for `rect`, using `composite` for elevation and slope.
+    /// Resolved material indices for `rect` (row-major), using `composite` for elevation and slope.
     pub fn resolve_materials(&self, composite: &Heightfield, rect: Rect, out: &mut Vec<u8>) {
         out.clear();
+        for (_, v) in par_bands(rect, |b| self.resolve_band(composite, b)) {
+            out.extend_from_slice(&v);
+        }
+    }
+
+    fn resolve_band(&self, composite: &Heightfield, rect: Rect) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rect.width() as usize * rect.height() as usize);
         let s = self.spec;
         let paint = self.material_paint.read_rect(rect);
         let need_masks = self.material_rules.iter().any(|r| r.enabled && r.mask != material::RuleMask::Any);
@@ -411,6 +425,7 @@ impl Document {
                 out.push(material::resolve(NO_OVERRIDE, &self.material_rules, self.default_material, h, slope, sv, pv).index());
             }
         }
+        out
     }
 
     /// Estimated bytes not shared with `prev` (for the undo budget).
@@ -478,6 +493,26 @@ impl Document {
         }
         r
     }
+}
+
+/// Splits `rect` into full-width row bands and maps them in parallel when large.
+/// Results are returned in row order.
+pub fn par_bands<T: Send>(rect: Rect, f: impl Fn(Rect) -> T + Sync) -> Vec<(Rect, T)> {
+    let area = rect.width() as usize * rect.height() as usize;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) as u32;
+    if area < 131_072 || threads <= 1 || rect.height() < threads * 4 {
+        return vec![(rect, f(rect))];
+    }
+    let band = rect.height().div_ceil(threads);
+    let bands: Vec<Rect> = (0..threads)
+        .map(|k| Rect { y0: rect.y0 + k * band, y1: (rect.y0 + (k + 1) * band).min(rect.y1), ..rect })
+        .filter(|b| !b.is_empty())
+        .collect();
+    std::thread::scope(|sc| {
+        let f = &f;
+        let hs: Vec<_> = bands.iter().map(|b| sc.spawn(move || (*b, f(*b)))).collect();
+        hs.into_iter().map(|h| h.join().expect("evaluation thread panicked")).collect()
+    })
 }
 
 pub fn slope_deg(h: &Heightfield, i: u32, j: u32, spacing: f32) -> f32 {

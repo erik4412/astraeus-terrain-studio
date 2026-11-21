@@ -116,7 +116,7 @@ fn pick_mesh(app: &EditorApp, at: [f32; 2]) -> Option<(u64, f32)> {
         if !hit_box || t0 > t1 {
             continue;
         }
-        for t in data.positions.chunks_exact(3) {
+        for t in data.positions.as_chunks::<3>().0 {
             if let Some(tt) = ray_tri(lo, ld, Vec3::from(t[0]), Vec3::from(t[1]), Vec3::from(t[2])) {
                 // Local t equals world t because the direction was transformed linearly.
                 if best.is_none_or(|b| tt < b.1) {
@@ -404,11 +404,10 @@ fn moved(app: &mut EditorApp, at: Option<[f32; 2]>, now: f64) {
             }
         }
         K::Rect => {
-            if let Some(p) = pick_at(app, at) {
-                if let ActiveOp::RectSelect { end, .. } = &mut app.op {
+            if let Some(p) = pick_at(app, at)
+                && let ActiveOp::RectSelect { end, .. } = &mut app.op {
                     *end = p;
                 }
-            }
         }
         K::Point(sid, k) => {
             if let Some(p) = pick_at(app, at) {
@@ -461,11 +460,17 @@ fn finish(app: &mut EditorApp) {
                 combine
             };
             app.edit("Rectangle selection", |d| {
-                if !d.selection_active {
+                if !d.selection_active || combine == MaskCombine::Replace {
                     d.selection.fill(0.0);
                 }
-                let full = d.spec.full_rect();
-                d.selection.update_rect(full, |i, j, v| {
+                // Outside the feathered rectangle the new value is 0: Replace, Add and Subtract leave it as is.
+                let area = if combine == MaskCombine::Intersect {
+                    d.spec.full_rect()
+                } else {
+                    world_rect(&d.spec, x0 - feather, z0 - feather, x1 + feather, z1 + feather)
+                };
+                let combine = if combine == MaskCombine::Replace { MaskCombine::Union } else { combine };
+                d.selection.update_rect(area, |i, j, v| {
                     let (x, z) = spec.sample_xz(i, j);
                     *v = combine.apply(*v, rect_mask_value(x, z, x0, z0, x1, z1, feather));
                 });
@@ -596,12 +601,11 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
         ctx.request_repaint();
     }
     app.hover = if pf.hovered || !app.op.is_none() { pf.pos.and_then(|p| pick_at(app, p)) } else { None };
-    if let ActiveOp::Stroke(s) = &app.op {
-        if let Some((x, z)) = s.last_xz {
+    if let ActiveOp::Stroke(s) = &app.op
+        && let Some((x, z)) = s.last_xz {
             let y = app.comp_height_world(x, z).unwrap_or(0.0);
             app.hover = Some(Vec3::new(x, y, z));
         }
-    }
     app.status_pf = pf;
 
     // ---- render ----
@@ -796,8 +800,8 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
         }
     }
     // Ramp preview.
-    if app.tool == ToolId::Ramp {
-        if let Some(a) = app.ramp.start {
+    if app.tool == ToolId::Ramp
+        && let Some(a) = app.ramp.start {
             let b = app.ramp.end.or_else(|| app.hover.map(|h| [h.x, h.z, h.y - oy])).unwrap_or(a);
             let (pa, pb) = (Vec3::new(a[0], a[2] + oy, a[1]), Vec3::new(b[0], b[2] + oy, b[1]));
             push_line(&mut lines, pa, pb, [0.95, 0.65, 0.2, 1.0]);
@@ -810,7 +814,6 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
                 }
             }
         }
-    }
     // Rectangle selection preview.
     if let ActiveOp::RectSelect { start, end, .. } = &app.op {
         let y = start.y.max(end.y) + 1.0;
@@ -825,8 +828,8 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
         }
     }
     // Stamp footprint.
-    if app.tool == ToolId::Stamp {
-        if let Some(h) = app.hover {
+    if app.tool == ToolId::Stamp
+        && let Some(h) = app.hover {
             let r = app.brush.radius;
             let (sn, cs) = app.stamp_rotation.to_radians().sin_cos();
             let pts: Vec<Vec3> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
@@ -840,10 +843,9 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
                 push_line(&mut lines, pts[k], pts[(k + 1) % 4], [0.95, 0.55, 0.12, 0.9]);
             }
         }
-    }
     // Selected mesh bounds.
-    if let Some(m) = app.selected_mesh.and_then(|id| app.doc.meshes.iter().find(|m| m.id == id)) {
-        if let Some(d) = app.mesh_assets.get(&m.path).and_then(|a| a.data.as_ref()) {
+    if let Some(m) = app.selected_mesh.and_then(|id| app.doc.meshes.iter().find(|m| m.id == id))
+        && let Some(d) = app.mesh_assets.get(&m.path).and_then(|a| a.data.as_ref()) {
             let mm = mesh_model(m);
             let c: Vec<Vec3> = (0..8)
                 .map(|k| mm.transform_point3(Vec3::new(if k & 1 == 0 { d.min[0] } else { d.max[0] }, if k & 2 == 0 { d.min[1] } else { d.max[1] }, if k & 4 == 0 { d.min[2] } else { d.max[2] })))
@@ -852,7 +854,6 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
                 push_line(&mut lines, c[a], c[b], [0.95, 0.70, 0.35, 1.0]);
             }
         }
-    }
     let _ = world_rect;
     let _ = HeightBounds::of;
     (lines, tris)

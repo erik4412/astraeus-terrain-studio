@@ -106,7 +106,10 @@ impl<T: Copy + PartialEq> TiledRaster<T> {
 
     /// Sets every cell to `v`, sharing a single tile.
     pub fn fill(&mut self, v: T) {
-        *self = Self::new(self.cols, self.rows, v);
+        // Keep storage (and therefore change tracking) untouched when nothing would change.
+        if self.constant_value() != Some(v) {
+            *self = Self::new(self.cols, self.rows, v);
+        }
     }
 
     /// `Some(v)` when every cell holds the same value.

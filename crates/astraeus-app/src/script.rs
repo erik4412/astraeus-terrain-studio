@@ -3,10 +3,13 @@
 //! tools, history and renderer as a user's. Each step checks its result; the
 //! run writes `report.json`, the saved project and the Roblox export.
 //!
-//! Workflow: create terrain -> navigate (no edits) -> sculpt mountains with
+//! Workflow: import a 16-bit PNG heightmap through the import window (preview,
+//! then confirm) -> navigate (no edits) -> sculpt mountains with
 //! every brush -> flatten a base -> protect it -> road and river splines ->
 //! paint materials and rules -> procedural noise layer -> cancel an erosion run
-//! -> undo everything / redo everything -> save, fail a save, reopen -> export.
+//! -> cancel a heightmap import -> import an 8-bit map as a layer -> undo
+//! everything / redo everything -> save, fail a save, reopen -> export standard
+//! files -> export a Worldforger package and parse/validate it -> generated Luau.
 
 use std::path::PathBuf;
 
@@ -20,6 +23,7 @@ use glam::Vec3;
 use serde_json::{Value, json};
 
 use crate::app::EditorApp;
+use crate::import_ui::ImportMode;
 use crate::interaction::PointerFrame;
 use crate::jobs::{Kind, OpPurpose};
 use crate::stats::percentile;
@@ -64,6 +68,7 @@ fn steps() -> Vec<Step> {
     let stroke = |path, shift, ctrl| Input::Stroke { path, shift, ctrl, escape_at: None };
     vec![
         s("warm-up", 30, Input::Idle),
+        s("import heightmap", 900, Input::Idle),
         s("orbit", 60, Input::Orbit),
         s("pan", 40, Input::Pan),
         s("zoom", 20, Input::Zoom),
@@ -93,9 +98,14 @@ fn steps() -> Vec<Step> {
         s("layer visibility", 2, Input::Idle),
         s("mesh import", 300, Input::Idle),
         s("mesh drag", 40, stroke(MESH_DRAG, false, false)),
+        s("import cancel", 900, Input::Idle),
+        s("import layer", 900, Input::Idle),
         s("undo and redo all", 3, Input::Idle),
         s("save and reopen", 3, Input::Idle),
         s("export", 3, Input::Idle),
+        s("export package", 3, Input::Idle),
+        s("export luau", 3, Input::Idle),
+        s("end", 1, Input::Idle),
     ]
 }
 
@@ -115,6 +125,31 @@ pub struct Script {
     pending_pos: Option<[f32; 2]>,
     mark: Option<Vec<u32>>,
     dabs: u64,
+    import_phase: u8,
+    import_heights: Vec<f32>,
+    outputs: Vec<(&'static str, u64)>,
+}
+
+/// Asymmetric 16-bit demo terrain: distinct corners (min X, min Z) 2000, (max X, min Z) 11000,
+/// (min X, max Z) 32000, (max X, max Z) 41000, plus a broad hill; row 0 is the image top.
+fn demo_level(i: u32, j: u32, w: u32, h: u32) -> u16 {
+    let (u, v) = (i as f64 / (w - 1) as f64, j as f64 / (h - 1) as f64);
+    let hill = 15000.0 * (-((u - 0.3).powi(2) + (v - 0.6).powi(2)) / 0.02).exp();
+    (2000.0 + 9000.0 * u + 30000.0 * v + hill).round() as u16
+}
+
+/// 8-bit layer map: 0 at (min X, min Z) rising to 255 at (max X, max Z).
+fn layer_level(i: u32, j: u32, w: u32, h: u32) -> u8 {
+    (255.0 * (i as f64 / (w - 1) as f64) * (j as f64 / (h - 1) as f64)).round() as u8
+}
+
+fn write_png(path: &std::path::Path, w: u32, h: u32, sixteen: bool, data: &[u8]) -> Result<(), String> {
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    e.set_color(png::ColorType::Grayscale);
+    e.set_depth(if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
+    let mut wr = e.write_header().map_err(|e| e.to_string())?;
+    wr.write_image_data(data).map_err(|e| e.to_string())
 }
 
 fn bits(h: &Heightfield) -> Vec<u32> {
@@ -139,6 +174,9 @@ impl Script {
             pending_pos: None,
             mark: None,
             dabs: 0,
+            import_phase: 0,
+            import_heights: vec![],
+            outputs: vec![],
         }
     }
 
@@ -208,6 +246,15 @@ impl Script {
             let r = astraeus_project::export::prepare(&fc, &m, &s)
                 .and_then(|img| astraeus_project::export::write_export(&self.dir.join("fixture.png"), &img, &s, &ctx).map_err(|e| e.to_string()));
             self.check("export orientation fixture", r.is_ok(), format!("{:?}", r.map(|r| (r.width_px, r.height_px))));
+            let (w, h) = (spec.columns, spec.rows);
+            let px: Vec<u8> = (0..h).flat_map(|j| (0..w).flat_map(move |i| demo_level(i, j, w, h).to_be_bytes())).collect();
+            let r = write_png(&self.dir.join("demo_heightmap_16bit.png"), w, h, true, &px);
+            self.check("write 16-bit PNG demo heightmap", r.is_ok(), format!("{w} x {h} {r:?}"));
+            self.import_heights = (0..h).flat_map(|j| (0..w).map(move |i| (demo_level(i, j, w, h) as f64 / 65535.0 * 60.0) as f32)).collect();
+            let (lw, lh) = (w / 2, h / 2);
+            let px: Vec<u8> = (0..lh).flat_map(|j| (0..lw).map(move |i| layer_level(i, j, lw, lh))).collect();
+            let r = write_png(&self.dir.join("layer_8bit.png"), lw, lh, false, &px);
+            self.check("write 8-bit PNG layer map (half resolution)", r.is_ok(), format!("{lw} x {lh} {r:?}"));
         }
         let Some(step) = self.steps.get(self.step) else { return };
         let (name, k, input, frames) = (step.name, self.frame, step.input, step.frames);
@@ -250,6 +297,23 @@ impl Script {
         let sc = self.scale;
         let tool = crate::app::Command::Tool;
         match name {
+            "import heightmap" => {
+                self.import_phase = 0;
+                app.import_file_chosen(ImportMode::NewProject, self.dir.join("demo_heightmap_16bit.png"));
+            }
+            "import cancel" | "import layer" => {
+                if name == "import cancel" {
+                    let m = app.doc.meshes.first().map(|m| m.position).unwrap_or([0.0; 3]);
+                    let (tx, tz) = (MESH_DRAG[1].0 * sc, MESH_DRAG[1].1 * sc);
+                    let moved = ((m[0] - tx).powi(2) + (m[2] - tz).powi(2)).sqrt() < 4.0 * sc + 4.0;
+                    let on_ground = app.comp_height_world(m[0], m[2]).is_some_and(|h| (h - m[1]).abs() < 0.01);
+                    self.check("dragging a mesh moves it over the terrain and snaps it", moved && on_ground, format!("at {:.1}, {:.1}, {:.1}", m[0], m[1], m[2]));
+                    self.check("meshes never change terrain heights", self.mark.as_ref() == Some(&bits(&app.comp)), "");
+                }
+                self.import_phase = 0;
+                self.mark = Some(bits(&app.comp));
+                app.import_file_chosen(ImportMode::Layer, self.dir.join("layer_8bit.png"));
+            }
             "raise mountain A" => {
                 app.camera.top();
                 app.camera.ortho = true;
@@ -449,12 +513,6 @@ impl Script {
                 app.run(tool(ToolId::Objects));
             }
             "undo and redo all" => {
-                let m = app.doc.meshes.first().map(|m| m.position).unwrap_or([0.0; 3]);
-                let (tx, tz) = (MESH_DRAG[1].0 * sc, MESH_DRAG[1].1 * sc);
-                let moved = ((m[0] - tx).powi(2) + (m[2] - tz).powi(2)).sqrt() < 4.0 * sc + 4.0;
-                let on_ground = app.comp_height_world(m[0], m[2]).is_some_and(|h| (h - m[1]).abs() < 0.01);
-                self.check("dragging a mesh moves it over the terrain and snaps it", moved && on_ground, format!("at {:.1}, {:.1}, {:.1}", m[0], m[1], m[2]));
-                self.check("meshes never change terrain heights", self.mark.as_ref() == Some(&bits(&app.comp)), "");
                 let final_bits = bits(&app.comp);
                 let final_doc = app.doc.clone();
                 let mut n = 0;
@@ -492,6 +550,8 @@ impl Script {
                             && d.material_paint.to_vec() == app.doc.material_paint.to_vec()
                             && d.material_rules == app.doc.material_rules
                             && d.meshes == app.doc.meshes;
+                        let prov = d.imports == app.doc.imports && d.imports.len() == 2 && d.project_id == app.doc.project_id;
+                        self.check("reopen preserves import provenance (2 records) and project ID", prov, format!("{} records", d.imports.len()));
                         self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 3 && same, format!("{saved:?}"));
                         app.replace_document(d, Some(p), v);
                         let again = bits(&app.comp) == bits(&c);
@@ -510,6 +570,60 @@ impl Script {
                 let _ = std::fs::write(self.dir.join("composite.f32"), raw);
                 let ok = r.as_ref().is_ok_and(|r| r.materials.len() >= 3);
                 self.check("export heightmap, colormap, metadata and instructions", ok, format!("{:?}", r.map(|r| (r.width_px, r.height_px, r.materials))));
+                if let Ok(m) = std::fs::metadata(self.dir.join("demo.png")) {
+                    self.outputs.push(("demo.png", m.len()));
+                }
+            }
+            "export package" => {
+                use astraeus_project::wfg;
+                let mats = app.resolved_materials();
+                let t0 = std::time::Instant::now();
+                let plan = wfg::plan(&app.doc, "Self-test world", &app.comp, &mats);
+                let p = self.dir.join("demo.wfgworld");
+                let written = wfg::write(&p, &plan);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let before = std::fs::read(&p).unwrap_or_default();
+                let refused = wfg::write(&self.dir, &plan).is_err();
+                let intact = std::fs::read(&p).unwrap_or_default() == before;
+                self.check("failed package write leaves the previous package intact", refused && intact, "");
+                let rev0 = app.doc.export_revision;
+                app.package_written(p.clone(), written.as_ref().map(|n| *n).map_err(|e| e.to_string()));
+                self.check("package export increments the export revision (undoable edit)", app.doc.export_revision == rev0 + 1, format!("revision {}", app.doc.export_revision));
+                let bytes = std::fs::read(&p).unwrap_or_default();
+                self.outputs.push(("demo.wfgworld", bytes.len() as u64));
+                match wfg::read(&bytes) {
+                    Ok(pkg) => {
+                        let h = wfg::heights(&pkg).unwrap_or_default();
+                        let same_h = h.len() == app.comp.heights().len() && h.iter().zip(app.comp.heights()).all(|(a, b)| a.to_bits() == b.to_bits());
+                        let same_m = wfg::materials(&pkg) == Some(&mats[..]);
+                        let id = pkg.manifest.project.get("id").and_then(|v| v.as_str()) == Some(app.doc.project_id.as_str());
+                        let rev = pkg.manifest.project.get("export_revision").and_then(|v| v.as_u64()) == Some(rev0 + 1);
+                        let s = app.doc.spec;
+                        let world = pkg.manifest.world.samples == [s.columns, s.rows] && pkg.manifest.world.origin == s.origin;
+                        self.check("package parses; heights bit-exact, materials equal", same_h && same_m, format!("{} bytes in {ms:.0} ms", bytes.len()));
+                        self.check("package manifest: project ID, revision, samples and origin", id && rev && world, format!("{} components", pkg.manifest.components.len()));
+                    }
+                    Err(e) => self.check("package parses", false, e.to_string()),
+                }
+                let mut bad = bytes.clone();
+                let n = bad.len();
+                bad[n - 5] ^= 0x40;
+                self.check("corrupted package byte is rejected by checksum", wfg::read(&bad).is_err(), "");
+                self.check("truncated package is rejected", wfg::read(&bytes[..n - 1]).is_err(), "");
+            }
+            "export luau" => {
+                let mats = app.resolved_materials();
+                match astraeus_project::luau::generate(&app.doc.project_id, app.doc.export_revision, "Self-test world", &app.comp, &mats, app.doc.water_level) {
+                    Ok(l) => {
+                        let p = self.dir.join("demo_terrain.lua");
+                        let ok = std::fs::write(&p, &l.source).is_ok();
+                        self.outputs.push(("demo_terrain.lua", l.source.len() as u64));
+                        let chunked = l.chunks == (l.columns.div_ceil(32) * l.rows.div_ceil(32)) as usize && l.source.matches("WriteVoxels(").count() == 1;
+                        let ids = l.source.contains(&app.doc.project_id) && !l.source.contains(&self.dir.display().to_string());
+                        self.check("generated Luau: chunked data + one decoder, IDs, no local paths", ok && chunked && ids, format!("{} KB, {} chunks, warnings {:?}", l.source.len() / 1024, l.chunks, l.warnings));
+                    }
+                    Err(e) => self.check("generated Luau", false, e),
+                }
             }
             _ => {}
         }
@@ -538,6 +652,13 @@ impl Script {
         let (name, frames) = (step.name, step.frames);
         let mut advance = self.frame + 1 >= frames;
         match name {
+            "import heightmap" | "import cancel" | "import layer" => {
+                if self.drive_import(app, name) {
+                    advance = true;
+                } else if advance {
+                    self.check(format!("{name} finished in time"), false, format!("phase {}", self.import_phase));
+                }
+            }
             "check navigation" if self.frame == 0 => {
                 let same = bits(&app.comp) == self.initial && !app.history.can_undo();
                 self.check("navigation never edits terrain", same, "orbit, pan and zoom over the terrain");
@@ -577,6 +698,101 @@ impl Script {
         true
     }
 
+    /// Drives the real import window: wait for decode, set mapping, wait for the preview, then confirm or cancel.
+    fn drive_import(&mut self, app: &mut EditorApp, name: &str) -> bool {
+        let spec = app.doc.spec;
+        match self.import_phase {
+            0 => {
+                let Some(d) = app.import.as_mut() else { return false };
+                if let Some(e) = d.error.clone() {
+                    self.check(format!("{name}: decode"), false, e);
+                    app.import = None;
+                    return true;
+                }
+                let (Some(src), Some(s)) = (d.src.clone(), d.settings.as_mut()) else { return false };
+                if name == "import heightmap" {
+                    let fmt = format!("{} {} {}x{}", src.format.label(), src.sample_type.label(), src.width, src.height);
+                    s.source_min = 0.0;
+                    s.source_max = 65535.0;
+                    s.output_min = 0.0;
+                    s.output_max = 60.0;
+                    self.check("16-bit PNG decoded as 16-bit (no 8-bit intermediate)", src.sample_type.bits() == 16, fmt);
+                } else {
+                    s.source_min = 0.0;
+                    s.source_max = 255.0;
+                    s.output_min = 0.0;
+                    s.output_max = 20.0;
+                    s.resample = astraeus_project::import::Resample::Bilinear;
+                    let target = (s.columns, s.rows) == (spec.columns, spec.rows);
+                    let detail = format!("{}x{} -> {}x{}", src.width, src.height, s.columns, s.rows);
+                    self.check(format!("{name}: half-resolution source targets the project grid"), target, detail);
+                }
+                self.import_phase = 1;
+                false
+            }
+            1 => {
+                let Some(d) = app.import.as_ref() else { return false };
+                if !d.ready() {
+                    return false;
+                }
+                let p = d.preview().expect("ready");
+                let ph = &p.heights;
+                let (c, r) = (ph.spec().columns - 1, ph.spec().rows - 1);
+                let k = [ph.get(0, 0), ph.get(c, 0), ph.get(0, r), ph.get(c, r)];
+                let ordered = if name == "import heightmap" { k[0] < k[1] && k[1] < k[2] && k[2] < k[3] } else { /* coarse preview grid samples just inside the corners */ k[0] < 0.1 && k[1] < 0.1 && k[2] < 0.1 && k[3] > 19.5 };
+                self.check(format!("{name}: 3D preview corners keep source orientation"), ordered, format!("{k:.2?}"));
+                if name == "import cancel" {
+                    let state = app.history.state_id();
+                    app.import = None;
+                    let same = self.mark.as_ref() == Some(&bits(&app.comp)) && app.history.state_id() == state;
+                    self.check("cancelling the import window leaves the project unchanged", same, "");
+                    return true;
+                }
+                let mut d = app.import.take().unwrap();
+                app.spawn_import_commit(&mut d);
+                app.import = Some(d);
+                self.import_phase = 2;
+                false
+            }
+            _ => {
+                if app.import.is_some() || app.jobs.busy(Kind::File) {
+                    return false;
+                }
+                if name == "import heightmap" {
+                    let h = app.comp.heights();
+                    let err = h.iter().zip(&self.import_heights).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let mut levels: Vec<u32> = h.iter().map(|v| v.to_bits()).collect();
+                    levels.sort_unstable();
+                    levels.dedup();
+                    let s = app.doc.spec;
+                    let ok = h.len() == self.import_heights.len() && err < 1e-4;
+                    self.check("imported terrain matches the 16-bit source exactly (orientation and precision)", ok, format!("{}x{}, max error {err:.2e} studs, {} distinct levels", s.columns, s.rows, levels.len()));
+                    self.check("more than 256 distinct elevation levels survive", levels.len() > 256, "");
+                    let rec = app.doc.imports.first();
+                    let rec_ok = app.doc.imports.len() == 1 && rec.is_some_and(|r| r.format == "PNG" && r.source_size == [s.columns, s.rows]);
+                    let detail = format!("{:?}", rec.map(|r| (&r.format, &r.sample_type, r.source_size)));
+                    self.check("import provenance recorded", rec_ok, detail);
+                    self.check("new project from heightmap starts with a clean history", !app.history.can_undo(), "");
+                    self.initial = bits(&app.comp);
+                } else {
+                    let before = self.mark.clone().unwrap_or_default();
+                    let l = app.doc.layers.last();
+                    let imported = l.is_some_and(|l| matches!(l.source, astraeus_core::LayerSource::Imported { .. }));
+                    let same_grid = app.doc.spec == spec;
+                    let (c, r) = (spec.columns - 1, spec.rows - 1);
+                    let corner = |i: u32, j: u32| app.comp.get(i, j) - f32::from_bits(before[(j * spec.columns + i) as usize]);
+                    let (d0, d1) = (corner(0, 0), corner(c, r));
+                    self.check("import as layer: new Imported layer, project grid unchanged", imported && same_grid && app.doc.imports.len() == 2, format!("{} layers", app.doc.layers.len()));
+                    self.check("layer adds 0 at (min X, min Z) and 20 at (max X, max Z)", d0.abs() < 1e-3 && (d1 - 20.0).abs() < 1e-3, format!("{d0:.4} / {d1:.4}"));
+                    let (labels, idx) = app.history.labels();
+                    let l = labels.get(idx).copied().unwrap_or("").to_string();
+                    self.check("layer import is one undoable step", l.starts_with("Import layer"), l);
+                }
+                true
+            }
+        }
+    }
+
     fn write_report(&self, app: &EditorApp) {
         let phase = |name: &str| -> Value {
             let f: Vec<_> = self.frames.iter().filter(|f| f.0 == name).collect();
@@ -606,6 +822,7 @@ impl Script {
             "worst_cpu_frames": worst,
             "checks": self.checks.iter().map(|(n, ok, d)| json!({ "name": n, "pass": ok, "detail": d })).collect::<Vec<_>>(),
             "all_pass": self.checks.iter().all(|c| c.1),
+            "outputs": self.outputs.iter().map(|(n, b)| json!({ "file": n, "bytes": b })).collect::<Vec<_>>(),
             "phases": { "navigate": phase("navigate"), "sculpt": phase("sculpt"), "other": phase("other"), "setup": phase("step setup (test harness)") },
         });
         let _ = std::fs::write(self.dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap());

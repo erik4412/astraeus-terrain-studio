@@ -19,8 +19,12 @@ use astraeus_core::material::Material;
 use crate::export::{self, ExportSettings, Resolution};
 
 pub const CHUNK: u32 = 32;
-/// Largest generated module verified to decode in Studio (see the vault test record).
-pub const TESTED_BYTES: usize = 400 * 1024;
+/// Largest module measured to load and decode in Studio via ScriptEditorService (TEST-016, synthetic
+/// 1024 x 1024 module, 4.0 MB). Pasting by hand and `apply()` (WriteVoxels) were not measured.
+pub const TESTED_BYTES: usize = 4200 * 1024;
+/// Studio refuses `Script.Source = ...` at or above this many characters (measured, TEST-016);
+/// larger modules must go through the script editor (paste) or ScriptEditorService.
+pub const SOURCE_PROPERTY_LIMIT: usize = 200_000;
 /// Above this the export dialog recommends the Worldforger package instead.
 pub const RECOMMENDED_MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -131,6 +135,12 @@ pub fn generate(
     src += "}\n";
     src += DECODER;
     let mut warnings = Vec::new();
+    if src.len() >= SOURCE_PROPERTY_LIMIT {
+        warnings.push(format!(
+            "The module is {} KB: Studio rejects setting Script.Source at 200,000 characters or more. Paste it into the script editor instead of assigning Source from a plugin or the command bar.",
+            src.len() / 1024
+        ));
+    }
     if src.len() > TESTED_BYTES {
         warnings.push(format!(
             "The module is {} KB, above the {} KB size verified in Studio. It may load slowly or fail.",
@@ -305,5 +315,6 @@ mod tests {
         let bm = vec![0u8; big.spec().sample_count()];
         let l = generate("x", 1, "big", &big, &bm, None).unwrap();
         assert!(l.warnings.iter().any(|w| w.contains("Worldforger package")), "{:?}", l.warnings);
+        assert!(l.warnings.iter().any(|w| w.contains("200,000 characters")), "{:?}", l.warnings);
     }
 }

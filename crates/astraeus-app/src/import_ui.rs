@@ -700,23 +700,41 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
         app.decode_import_raw(&mut d);
     }
     if commit {
-        d.committing = true;
-        let (src, s) = (d.src.clone().unwrap(), d.settings.clone().unwrap());
-        let (mode, target, content, name) = (d.mode, d.target, d.layer_content, d.layer_name.clone());
-        let ctx2 = app.ctx.clone();
-        app.jobs.spawn(&ctx2, Kind::File, "Importing heightmap", false, move |_| Outcome::ImportDone {
-            mode,
-            content,
-            name,
-            result: import::run(&src, &s, target, mode == ImportMode::Layer).map(|r| (r, serde_json::to_string(&s).unwrap_or_default())),
-        });
+        app.spawn_import_commit(&mut d);
     }
     if !close {
         app.import = Some(d);
     }
 }
 
+impl ImportDialog {
+    /// Decoded, settings valid and the preview built: the confirm button is enabled.
+    pub fn ready(&self) -> bool {
+        let (Some(src), Some(s)) = (&self.src, &self.settings) else { return false };
+        // The preview must have been rebuilt for the current settings.
+        s.validate(src).is_ok() && self.preview.is_some() && !self.committing && self.last.as_ref().is_some_and(|l| &l.0 == s)
+    }
+
+    pub fn preview(&self) -> Option<&ImportResult> {
+        self.preview.as_ref()
+    }
+}
+
 impl EditorApp {
+    /// What the confirm button does: runs the full import in the background; the result lands in `import_committed`.
+    pub fn spawn_import_commit(&mut self, d: &mut ImportDialog) {
+        let (Some(src), Some(s)) = (d.src.clone(), d.settings.clone()) else { return };
+        d.committing = true;
+        let (mode, target, content, name) = (d.mode, d.target, d.layer_content, d.layer_name.clone());
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Importing heightmap", false, move |_| Outcome::ImportDone {
+            mode,
+            content,
+            name,
+            result: import::run(&src, &s, target, mode == ImportMode::Layer).map(|r| (r, serde_json::to_string(&s).unwrap_or_default())),
+        });
+    }
+
     fn decode_import_raw(&mut self, d: &mut ImportDialog) {
         self.decode_import(d);
     }

@@ -471,7 +471,7 @@ fn export_dialog(app: &mut EditorApp, ctx: &egui::Context) {
                             ui.label(format!("{} × {} (4-stud voxels), {} chunks", l.columns, l.rows, l.chunks));
                             ui.end_row();
                             ui.label("Script size");
-                            ui.label(format!("{:.1} KB (verified up to {} KB)", l.source.len() as f64 / 1024.0, astraeus_project::luau::TESTED_BYTES / 1024));
+                            ui.label(format!("{:.1} KB (Studio decode measured up to {:.1} MB; Source assignment limit 200,000 chars)", l.source.len() as f64 / 1024.0, astraeus_project::luau::TESTED_BYTES as f64 / 1048576.0));
                             ui.end_row();
                             ui.label("Height precision");
                             ui.label(format!("{:.5} studs per level (16-bit)", l.quantization_step));

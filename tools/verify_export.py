@@ -71,7 +71,7 @@ check("import instructions give Position, Size and caveats", "Position" in txt a
 
 # 4. Project container v2 integrity.
 raw = (d / "demo.astraeus").read_bytes()
-check("project magic and version 2", raw[:16] == b"ASTRAEUS-PROJECT" and struct.unpack_from("<I", raw, 16)[0] == 2)
+check("project magic and version 3", raw[:16] == b"ASTRAEUS-PROJECT" and struct.unpack_from("<I", raw, 16)[0] == 3)
 mlen = struct.unpack_from("<I", raw, 20)[0]
 man = raw[24:24 + mlen]
 check("manifest CRC", zlib.crc32(man) == struct.unpack_from("<I", raw, 24 + mlen)[0])

@@ -1,0 +1,6 @@
+[package]
+name = "astraeus-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

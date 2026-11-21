@@ -1,0 +1,10 @@
+[package]
+name = "astraeus-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+astraeus-core = { version = "0.1.0", path = "../astraeus-core" }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.34.3"
+wgpu = "30"

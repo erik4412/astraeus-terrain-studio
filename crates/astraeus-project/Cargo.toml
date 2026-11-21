@@ -1,0 +1,11 @@
+[package]
+name = "astraeus-project"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+astraeus-core = { version = "0.1.0", path = "../astraeus-core" }
+crc32fast = "1.5.5"
+png = "0.18.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

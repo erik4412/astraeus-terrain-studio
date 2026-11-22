@@ -9,6 +9,7 @@ mod jobs;
 mod panels;
 mod script;
 mod settings;
+mod spline_ui;
 mod stats;
 mod theme;
 mod tools;

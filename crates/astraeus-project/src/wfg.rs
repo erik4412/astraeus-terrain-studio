@@ -1,4 +1,5 @@
-//! Worldforger world package (`.wfgworld`), container version 1, schema 1.0.
+//! Worldforger world package (`.wfgworld`), container version 1, schema 1.1 (reads 1.0 and 1.1).
+//! The contract is `docs/wfgworld-schema.md`.
 //!
 //! ```text
 //! offset 0   8 bytes  magic "WFGWORLD"
@@ -29,7 +30,7 @@ use std::path::Path;
 
 use astraeus_core::document::Document;
 use astraeus_core::material::Material;
-use astraeus_core::spline::SplineKind;
+use astraeus_core::spline::{ControlPoint, MAX_SPLINE_POINTS, MAX_SPLINES, Spline, SplineKind, SplineMode, SplineProfile};
 use astraeus_core::{Heightfield, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,7 +41,7 @@ pub const MAGIC: &[u8; 8] = b"WFGWORLD";
 pub const CONTAINER_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 32;
 pub const SCHEMA_MAJOR: u32 = 1;
-pub const SCHEMA_MINOR: u32 = 0;
+pub const SCHEMA_MINOR: u32 = 1;
 pub const MAX_MANIFEST: u64 = 16 << 20;
 pub const MAX_PACKAGE: u64 = 1 << 30;
 pub const MAX_PAYLOADS: usize = 256;
@@ -59,10 +60,13 @@ pub const COMPONENT_TYPES: &[ComponentTypeInfo] = &[
     ComponentTypeInfo { name: "water.level", family: "Water", version: 1, emitted_by_astraeus: true, description: "Global water surface over the terrain footprint" },
     ComponentTypeInfo { name: "water.ocean", family: "Water", version: 1, emitted_by_astraeus: false, description: "Ocean body with shoreline region" },
     ComponentTypeInfo { name: "water.lake", family: "Water", version: 1, emitted_by_astraeus: false, description: "Lake body with surface and mask" },
-    ComponentTypeInfo { name: "water.river", family: "Water", version: 1, emitted_by_astraeus: true, description: "River spline: control points, channel, water surface profile" },
+    ComponentTypeInfo { name: "water.river", family: "Water", version: 2, emitted_by_astraeus: true, description: "River spline (common spline block): channel and water surface profile" },
     ComponentTypeInfo { name: "water.waterfall", family: "Water", version: 1, emitted_by_astraeus: false, description: "Waterfall effect between two elevations" },
-    ComponentTypeInfo { name: "path.road", family: "Paths", version: 1, emitted_by_astraeus: true, description: "Road spline with grade profile and cross-section" },
-    ComponentTypeInfo { name: "path.trail", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Footpath" },
+    ComponentTypeInfo { name: "path.road", family: "Paths", version: 2, emitted_by_astraeus: true, description: "Road spline (common spline block) with grade profile and cross-section" },
+    ComponentTypeInfo { name: "path.trail", family: "Paths", version: 1, emitted_by_astraeus: true, description: "Footpath spline (common spline block)" },
+    ComponentTypeInfo { name: "terrain.ridge", family: "Terrain", version: 1, emitted_by_astraeus: true, description: "Ridge spline: raises terrain along a curve" },
+    ComponentTypeInfo { name: "terrain.valley", family: "Terrain", version: 1, emitted_by_astraeus: true, description: "Valley spline: lowers terrain along a curve" },
+    ComponentTypeInfo { name: "terrain.modifier", family: "Terrain", version: 1, emitted_by_astraeus: true, description: "Custom spline modifier: raise, lower or flatten" },
     ComponentTypeInfo { name: "path.railway", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Railway" },
     ComponentTypeInfo { name: "path.drainage", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Drainage channel" },
     ComponentTypeInfo { name: "path.wall", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Wall along a spline" },
@@ -154,6 +158,32 @@ pub struct Component {
     /// Reimport ownership: "package" (replaced on reimport) or "user".
     pub ownership: String,
     pub status: Compatibility,
+    /// CRC-32 (8 lowercase hex) of the writer's compact JSON of this component without this key;
+    /// "unknown" for 1.0 packages. Compare only against fingerprints from the same writer.
+    #[serde(default = "unknown_fingerprint")]
+    pub fingerprint: String,
+}
+
+fn unknown_fingerprint() -> String {
+    "unknown".into()
+}
+
+/// Fingerprint of a component as serialised: CRC-32 of `serde_json::to_vec` of the value with the
+/// `fingerprint` key removed. serde_json maps are ordered (no `preserve_order`), so keys are sorted.
+pub fn fingerprint_value(v: &Value) -> String {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("fingerprint");
+    }
+    format!("{:08x}", crc32fast::hash(&serde_json::to_vec(&v).expect("json serialises")))
+}
+
+impl Component {
+    fn seal(mut self) -> Self {
+        self.fingerprint.clear();
+        self.fingerprint = fingerprint_value(&serde_json::to_value(&self).expect("component serialises"));
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -222,40 +252,164 @@ pub struct PackagePlan {
     pub manifest: Manifest,
     pub heights: Vec<u8>,
     pub materials: Vec<u8>,
+    /// `terrain.height_base`: the composite before spline modifiers. Present whenever the document has a spline.
+    pub height_base: Option<Vec<u8>>,
     pub estimated_bytes: u64,
 }
 
-fn spline_component(s: &astraeus_core::Spline, oy: f32) -> Component {
-    let pts: Vec<Value> = s.points.iter().map(|p| json!({ "x": p.x, "z": p.z, "elevation": p.y, "world_y": p.y + oy })).collect();
-    let (type_, params, status, import) = match s.kind {
-        SplineKind::Road(r) => (
-            "path.road",
-            json!({ "points": pts, "width": r.width, "shoulder": r.shoulder, "max_grade_pct": r.max_grade_pct, "min_radius": r.min_radius, "enabled": s.enabled, "curve": "catmull-rom", "elevation_profile": "linear between points" }),
-            Compatibility::Baked,
-            "bake_into_terrain",
-        ),
-        SplineKind::River(r) => (
-            "water.river",
-            json!({ "points": pts, "width": r.width, "depth": r.depth, "bank": r.bank, "enabled": s.enabled, "curve": "catmull-rom", "flow": "first point to last", "surface": "point elevation is the water surface" }),
-            Compatibility::Baked,
-            "bake_into_terrain",
-        ),
-    };
+fn handle(h: Option<[f32; 3]>) -> Value {
+    h.map_or(Value::Null, |h| json!({ "x": h[0], "y": h[1], "z": h[2] }))
+}
+
+/// The common spline block (`params.spline`, schema §4). `oy` is the datum, for `world_y`.
+pub fn spline_block(s: &Spline, oy: f32) -> Value {
+    let points: Vec<Value> = s
+        .points
+        .iter()
+        .map(|p| json!({ "x": p.x, "z": p.z, "y": p.y, "world_y": p.y + oy, "width": p.width, "handle_in": handle(p.handle_in), "handle_out": handle(p.handle_out) }))
+        .collect();
+    let mut settings = serde_json::Map::new();
+    for (k, v) in &s.settings.extra {
+        settings.insert(k.clone(), v.clone());
+    }
+    settings.insert("max_grade_pct".into(), json!(s.settings.max_grade_pct));
+    settings.insert("min_radius".into(), json!(s.settings.min_radius));
+    settings.insert("mode".into(), serde_json::to_value(s.settings.mode).expect("mode serialises"));
+    json!({
+        "uuid": s.uuid, "kind": s.kind.slug(), "closed": s.closed && s.kind != SplineKind::River, "enabled": s.enabled, "curve": "catmull-rom",
+        "points": points, "width": s.width, "falloff": s.falloff, "depth": s.depth, "height": s.height,
+        "profile": serde_json::to_value(s.profile).expect("profile serialises"),
+        "material": s.material.map(|m| m.enum_name()), "seed": s.seed,
+        "settings": settings, "metadata": s.metadata,
+    })
+}
+
+fn spline_component(s: &Spline, oy: f32) -> Component {
+    let (type_, version) = s.kind.component();
     Component {
-        id: format!("spline:{}", s.id),
+        id: format!("spline:{}", s.uuid),
         type_: type_.into(),
-        version: 1,
+        version,
         required: false,
         name: s.name.clone(),
         transform: None,
-        params,
+        params: json!({ "spline": spline_block(s, oy) }),
         payloads: vec![],
         assets: vec![],
         dependencies: vec!["terrain.height".into()],
-        import: import.into(),
+        import: "bake_into_terrain".into(),
         ownership: "package".into(),
-        status,
+        status: Compatibility::Baked,
+        fingerprint: String::new(),
     }
+    .seal()
+}
+
+fn is_spline_type(t: &str) -> bool {
+    SplineKind::ALL.iter().any(|k| k.component().0 == t)
+}
+
+fn num(v: &Value, k: &str) -> Option<f32> {
+    v.get(k).and_then(Value::as_f64).map(|x| x as f32)
+}
+
+/// The common spline block of a spline component. 1.0 `path.road` / `water.river` v1 components
+/// are migrated (schema §3): uuid = id without `spline:`, closed = false, profile smooth,
+/// material null, `elevation` becomes `y`, road `shoulder` / river `bank` become `falloff`.
+pub fn spline_block_of(c: &Component) -> Result<Value, String> {
+    if let Some(b) = c.params.get("spline").filter(|b| b.is_object()) {
+        return Ok(b.clone());
+    }
+    let kind = match (c.type_.as_str(), c.version) {
+        ("path.road", 1) => SplineKind::Road,
+        ("water.river", 1) => SplineKind::River,
+        _ => return Err(format!("{} v{} has no params.spline block", c.type_, c.version)),
+    };
+    let p = &c.params;
+    let points: Vec<Value> = p
+        .get("points")
+        .and_then(Value::as_array)
+        .ok_or("missing points")?
+        .iter()
+        .map(|q| {
+            let y = q.get("elevation").or_else(|| q.get("y")).cloned().unwrap_or(Value::Null);
+            json!({ "x": q.get("x"), "z": q.get("z"), "y": y, "world_y": q.get("world_y"), "width": null, "handle_in": null, "handle_out": null })
+        })
+        .collect();
+    let (depth, falloff) = match kind {
+        SplineKind::River => (p.get("depth").cloned().unwrap_or(json!(0)), p.get("bank").cloned()),
+        _ => (json!(0), p.get("shoulder").cloned()),
+    };
+    Ok(json!({
+        "uuid": c.id.strip_prefix("spline:").unwrap_or(&c.id), "kind": kind.slug(), "closed": false,
+        "enabled": p.get("enabled").and_then(Value::as_bool).unwrap_or(true), "curve": "catmull-rom",
+        "points": points, "width": p.get("width"), "falloff": falloff, "depth": depth, "height": 0, "profile": "smooth", "material": null, "seed": 0,
+        "settings": { "max_grade_pct": p.get("max_grade_pct").cloned().unwrap_or(json!(12)), "min_radius": p.get("min_radius").cloned().unwrap_or(json!(40)), "mode": "raise" },
+        "metadata": {},
+    }))
+}
+
+/// Parses and validates a common spline block (limits: at most 4096 points, finite coordinates within 1e6).
+/// The editor-internal `id` is 0. Unknown materials are dropped.
+pub fn spline_from_block(b: &Value, name: &str) -> Result<Spline, String> {
+    let kind = b.get("kind").and_then(Value::as_str).and_then(SplineKind::from_slug).ok_or("unknown spline kind")?;
+    let pts = b.get("points").and_then(Value::as_array).ok_or("missing points")?;
+    if pts.len() > MAX_SPLINE_POINTS {
+        return Err(format!("{} points; at most {MAX_SPLINE_POINTS}", pts.len()));
+    }
+    let h = |v: Option<&Value>| -> Result<Option<[f32; 3]>, String> {
+        match v {
+            None | Some(Value::Null) => Ok(None),
+            Some(o) => Ok(Some([num(o, "x").ok_or("bad handle")?, num(o, "y").unwrap_or(0.0), num(o, "z").ok_or("bad handle")?])),
+        }
+    };
+    let mut points = Vec::with_capacity(pts.len());
+    for q in pts {
+        let (x, z) = (num(q, "x").ok_or("point without x")?, num(q, "z").ok_or("point without z")?);
+        let y = num(q, "y").or_else(|| num(q, "elevation")).ok_or("point without y")?;
+        points.push(ControlPoint { x, z, y, width: num(q, "width"), handle_in: h(q.get("handle_in"))?, handle_out: h(q.get("handle_out"))? });
+    }
+    let mut s = Spline::new(0, kind, name, ControlPoint::new(0.0, 0.0, 0.0));
+    s.points = points;
+    s.uuid = b.get("uuid").and_then(Value::as_str).ok_or("missing uuid")?.to_string();
+    s.closed = b.get("closed").and_then(Value::as_bool).unwrap_or(false);
+    s.enabled = b.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    s.width = num(b, "width").unwrap_or(s.width);
+    s.falloff = num(b, "falloff").unwrap_or(s.falloff);
+    s.depth = num(b, "depth").unwrap_or(s.depth);
+    s.height = num(b, "height").unwrap_or(s.height);
+    s.profile = match b.get("profile").and_then(Value::as_str) {
+        Some("linear") => SplineProfile::Linear,
+        _ => SplineProfile::Smooth,
+    };
+    s.material = b.get("material").and_then(Value::as_str).and_then(Material::from_enum_name);
+    s.seed = b.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(Value::Object(o)) = b.get("settings") {
+        for (k, v) in o {
+            match k.as_str() {
+                "max_grade_pct" => s.settings.max_grade_pct = v.as_f64().ok_or("bad max_grade_pct")? as f32,
+                "min_radius" => s.settings.min_radius = v.as_f64().ok_or("bad min_radius")? as f32,
+                "mode" => s.settings.mode = serde_json::from_value::<SplineMode>(v.clone()).map_err(|_| "bad mode")?,
+                _ => {
+                    s.settings.extra.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(m)) = b.get("metadata") {
+        s.metadata = m.clone();
+    }
+    s.validate()?;
+    Ok(s)
+}
+
+/// Every spline component this reader understands, parsed (1.0 road and river migrated).
+pub fn splines(p: &Package) -> Vec<Result<Spline, String>> {
+    p.known
+        .iter()
+        .filter(|c| is_spline_type(&c.type_))
+        .map(|c| spline_block_of(c).and_then(|b| spline_from_block(&b, &c.name)))
+        .collect()
 }
 
 /// Builds the package contents from the editor state (`composite` and resolved `materials` cover the full terrain).
@@ -268,6 +422,13 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         heights.extend_from_slice(&h.to_le_bytes());
     }
     let mats = materials.to_vec();
+    let height_base = (!doc.splines.is_empty()).then(|| {
+        let mut b = Vec::with_capacity(heights.len());
+        for h in doc.composite_base().heights() {
+            b.extend_from_slice(&h.to_le_bytes());
+        }
+        b
+    });
     let mut comps: Vec<Component> = Vec::new();
     let mut summary = ExportSummary::default();
     if let Some(w) = doc.water_level {
@@ -285,7 +446,9 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
             import: "create".into(),
             ownership: "package".into(),
             status: Compatibility::Native,
-        });
+            fingerprint: String::new(),
+        }
+        .seal());
     }
     for sp in &doc.splines {
         comps.push(spline_component(sp, s.origin[1]));
@@ -306,7 +469,9 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
             import: "create".into(),
             ownership: "package".into(),
             status: Compatibility::MissingAsset,
-        });
+            fingerprint: String::new(),
+        }
+        .seal());
     }
     if !doc.material_rules.is_empty() {
         comps.push(Component {
@@ -325,7 +490,9 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
             import: "metadata_only".into(),
             ownership: "package".into(),
             status: Compatibility::Baked,
-        });
+            fingerprint: String::new(),
+        }
+        .seal());
     }
     for c in &comps {
         let line = format!("{} ({})", c.name, c.type_);
@@ -339,6 +506,9 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         }
     }
     summary.baked.push(format!("{} terrain layer(s) composited into terrain.height", doc.layers.len()));
+    if height_base.is_some() {
+        summary.baked.push(format!("{} spline(s) applied to terrain.height; terrain.height_base holds the terrain before splines", doc.splines.len()));
+    }
     summary.unsupported.push("Editor-only data not exported: protection and selection masks, layer stack structure, undo history".into());
     if s.spacing != 4.0 {
         summary.warnings.push(format!("Sample spacing is {} studs; Roblox voxels are 4 studs, so the importer resamples.", s.spacing));
@@ -350,7 +520,7 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         e.required |= c.required;
     }
     let palette: Vec<&str> = Material::ALL.iter().map(|m| m.enum_name()).collect();
-    let payloads = vec![
+    let mut payloads = vec![
         PayloadEntry {
             id: "terrain.height".into(),
             kind: "terrain.heightfield".into(),
@@ -374,10 +544,24 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
             extra: json!({ "palette": palette }),
         },
     ];
+    if let Some(b) = &height_base {
+        payloads.push(PayloadEntry {
+            id: "terrain.height_base".into(),
+            kind: "terrain.heightfield".into(),
+            encoding: "f32-le row-major; terrain before spline modifiers; values relative to world.origin[1]".into(),
+            dims: [s.columns, s.rows],
+            offset: (heights.len() + mats.len()) as u64,
+            length: b.len() as u64,
+            crc32: crc32fast::hash(b),
+            required: false,
+            extra: json!({}),
+        });
+    }
     let manifest = Manifest {
         format: "worldforger-world-package".into(),
         schema: [SCHEMA_MAJOR, SCHEMA_MINOR],
         project: json!({ "id": doc.project_id, "name": project_name, "export_revision": doc.export_revision + 1,
+            "revision_parent": (doc.export_revision > 0).then_some(doc.export_revision),
             "exported_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }),
         generator: json!({ "name": "Astraeus Terrain Studio", "version": env!("CARGO_PKG_VERSION") }),
         world: World {
@@ -398,13 +582,13 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         report: summary,
     };
     let json_len = serde_json::to_vec(&manifest).map(|v| v.len()).unwrap_or(0) as u64;
-    let estimated_bytes = HEADER_SIZE as u64 + json_len + heights.len() as u64 + mats.len() as u64;
-    PackagePlan { manifest, heights, materials: mats, estimated_bytes }
+    let estimated_bytes = HEADER_SIZE as u64 + json_len + heights.len() as u64 + mats.len() as u64 + height_base.as_ref().map_or(0, |b| b.len() as u64);
+    PackagePlan { manifest, heights, materials: mats, height_base, estimated_bytes }
 }
 
 pub fn encode(p: &PackagePlan) -> Vec<u8> {
     let json = serde_json::to_vec_pretty(&p.manifest).expect("manifest serialises");
-    let mut out = Vec::with_capacity(HEADER_SIZE + json.len() + p.heights.len() + p.materials.len());
+    let mut out = Vec::with_capacity(HEADER_SIZE + json.len() + p.heights.len() + p.materials.len() + p.height_base.as_ref().map_or(0, Vec::len));
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
     out.extend_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
@@ -414,6 +598,9 @@ pub fn encode(p: &PackagePlan) -> Vec<u8> {
     out.extend_from_slice(&json);
     out.extend_from_slice(&p.heights);
     out.extend_from_slice(&p.materials);
+    if let Some(b) = &p.height_base {
+        out.extend_from_slice(b);
+    }
     out
 }
 
@@ -502,8 +689,8 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
     if manifest.format != "worldforger-world-package" {
         return Err(mal("manifest format identifier"));
     }
-    if manifest.schema[0] != SCHEMA_MAJOR {
-        return Err(PackageError::Version(format!("schema {}.{}; this reader supports {SCHEMA_MAJOR}.x", manifest.schema[0], manifest.schema[1])));
+    if manifest.schema[0] != SCHEMA_MAJOR || manifest.schema[1] > SCHEMA_MINOR {
+        return Err(PackageError::Version(format!("schema {}.{}; this reader supports {SCHEMA_MAJOR}.0 to {SCHEMA_MAJOR}.{SCHEMA_MINOR}", manifest.schema[0], manifest.schema[1])));
     }
     if manifest.payloads.len() > MAX_PAYLOADS || manifest.components.len() > MAX_COMPONENTS {
         return Err(PackageError::TooLarge("too many payloads or components".into()));
@@ -527,6 +714,11 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
             }
         }
         ranges.push((p.offset, end, &p.id));
+    }
+    if let (Some(h), Some(b)) = (manifest.payloads.iter().find(|p| p.id == "terrain.height"), manifest.payloads.iter().find(|p| p.id == "terrain.height_base"))
+        && (h.dims != b.dims || b.kind != "terrain.heightfield")
+    {
+        return Err(mal("terrain.height_base does not match terrain.height"));
     }
     ranges.sort();
     for w in ranges.windows(2) {
@@ -561,6 +753,13 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
     if !blocked.is_empty() {
         return Err(PackageError::UnsupportedRequired(blocked));
     }
+    let spline_count = known.iter().map(|c| c.type_.as_str()).chain(unknown.iter().map(|u| u.1.as_str())).filter(|t| is_spline_type(t)).count();
+    if spline_count > MAX_SPLINES {
+        return Err(PackageError::TooLarge(format!("{spline_count} splines; at most {MAX_SPLINES}")));
+    }
+    for c in known.iter().filter(|c| is_spline_type(&c.type_)) {
+        spline_block_of(c).and_then(|b| spline_from_block(&b, &c.name)).map_err(|e| PackageError::Malformed(format!("spline {}: {e}", c.id)))?;
+    }
     Ok(Package { manifest, known, unknown, payload_base: mend, bytes })
 }
 
@@ -578,6 +777,11 @@ pub fn heights(p: &Package) -> Option<Vec<f32>> {
     Some(p.payload("terrain.height")?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
 }
 
+/// `terrain.height_base` (terrain before splines), when the package has splines.
+pub fn height_base(p: &Package) -> Option<Vec<f32>> {
+    Some(p.payload("terrain.height_base")?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+}
+
 pub fn materials<'a>(p: &Package<'a>) -> Option<&'a [u8]> {
     p.payload("terrain.materials")
 }
@@ -590,14 +794,15 @@ pub fn full_rect(p: &Package) -> Rect {
 mod tests {
     use super::*;
     use astraeus_core::heightfield::{FIXTURE_CORNERS, asymmetric_fixture};
-    use astraeus_core::spline::{ControlPoint, Spline};
     use astraeus_core::{MeshObject, TerrainSpec};
 
     fn plan_fixture() -> (PackagePlan, Document) {
         let mut d = Document::from_base(&asymmetric_fixture(TerrainSpec::from_footprint(256.0, 192.0, 4.0).unwrap()).unwrap());
         d.water_level = Some(42.0);
         let id = d.alloc_id();
-        d.splines.push(Spline { id, name: "Road 1".into(), kind: SplineKind::default_road(), points: vec![ControlPoint { x: -50.0, z: 0.0, y: 20.0 }, ControlPoint { x: 50.0, z: 0.0, y: 30.0 }], enabled: true });
+        let mut road = Spline::new(id, SplineKind::Road, "Road 1", ControlPoint::new(-50.0, 0.0, 20.0));
+        road.points.push(ControlPoint::new(50.0, 0.0, 30.0));
+        d.splines.push(road);
         let id = d.alloc_id();
         d.meshes.push(MeshObject { id, name: "Rock".into(), path: "C:/Users/someone/private/rock.obj".into(), position: [1.0, 2.0, 3.0], rotation_deg: [0.0, 45.0, 0.0], scale: [1.0; 3], visible: true });
         let comp = d.composite();
@@ -614,10 +819,16 @@ mod tests {
         let (p, d) = plan_fixture();
         let bytes = encode(&p);
         let pkg = read(&bytes).unwrap();
+        let h = heights(&pkg).unwrap();
         assert_eq!(pkg.manifest, p.manifest);
+        assert_eq!(pkg.manifest.schema, [1, 1]);
         assert_eq!(pkg.known.len(), 3, "water level, road, mesh");
         assert!(pkg.unknown.is_empty());
-        let h = heights(&pkg).unwrap();
+        assert_eq!(height_base(&pkg).expect("terrain.height_base is written when a spline exists").len(), h.len());
+        assert_eq!(pkg.manifest.project["revision_parent"], Value::Null);
+        let road = pkg.known.iter().find(|c| c.type_ == "path.road").unwrap();
+        assert_eq!((road.version, road.id.starts_with("spline:"), road.required, road.import.as_str()), (2, true, false, "bake_into_terrain"));
+        assert_eq!(road.params["spline"]["uuid"], d.splines[0].uuid.as_str());
         assert_eq!(h[0], FIXTURE_CORNERS[0]);
         assert_eq!(h[63], FIXTURE_CORNERS[1]);
         assert_eq!(h[(47 * 64) as usize], FIXTURE_CORNERS[2]);
@@ -673,6 +884,193 @@ mod tests {
         assert_eq!(read(&with_extra_component(newer)).unwrap().unknown.len(), 1);
         let required = json!({ "id": "future:2", "type": "gameplay.portal", "version": 1, "required": true });
         assert!(matches!(read(&with_extra_component(required)), Err(PackageError::UnsupportedRequired(v)) if v[0].contains("gameplay.portal")));
+    }
+
+    fn every_kind_doc() -> Document {
+        let (_, mut d) = plan_fixture();
+        d.splines.clear();
+        for (k, kind) in SplineKind::ALL.into_iter().enumerate() {
+            let id = d.alloc_id();
+            let z = -80.0 + 30.0 * k as f32;
+            let mut s = Spline::new(id, kind, format!("{} 1", kind.label()), ControlPoint::new(-60.0, z, 40.0));
+            s.points.push(ControlPoint { width: Some(30.0), handle_out: Some([5.0, 0.0, 5.0]), ..ControlPoint::new(0.0, z + 8.0, 36.0) });
+            s.points.push(ControlPoint { handle_in: Some([-5.0, 0.0, 5.0]), ..ControlPoint::new(60.0, z, 30.0) });
+            s.closed = kind == SplineKind::Path;
+            s.material = Some(Material::Asphalt);
+            s.metadata.insert("note".into(), json!({ "k": [1, 2] }));
+            d.splines.push(s);
+        }
+        d
+    }
+
+    fn package_of(d: &Document) -> Vec<u8> {
+        let comp = d.composite();
+        let mut m = Vec::new();
+        d.resolve_materials(&comp, d.spec.full_rect(), &mut m);
+        encode(&plan(d, "Fixture", &comp, &m))
+    }
+
+    #[test]
+    fn all_spline_kinds_round_trip_through_the_package() {
+        let d = every_kind_doc();
+        let bytes = package_of(&d);
+        let pkg = read(&bytes).unwrap();
+        let got: Vec<Spline> = splines(&pkg).into_iter().map(|s| s.unwrap()).collect();
+        assert_eq!(got.len(), 6);
+        for (a, b) in d.splines.iter().zip(&got) {
+            let mut b = b.clone();
+            b.id = a.id;
+            assert_eq!(&b, a, "{} survives the 1.1 block", a.name);
+        }
+        let types: Vec<&str> = pkg.known.iter().filter(|c| c.id.starts_with("spline:")).map(|c| c.type_.as_str()).collect();
+        assert_eq!(types, ["path.road", "path.trail", "water.river", "terrain.ridge", "terrain.valley", "terrain.modifier"]);
+        let river = pkg.known.iter().find(|c| c.type_ == "water.river").unwrap();
+        assert_eq!(river.params["spline"]["closed"], false);
+        assert_eq!(river.params["spline"]["points"][1]["handle_out"], json!({ "x": 5.0, "y": 0.0, "z": 5.0 }));
+        assert_eq!(river.params["spline"]["material"], "Asphalt");
+        assert_eq!(river.params["spline"]["points"][1]["world_y"], 36.0 + d.spec.origin[1]);
+    }
+
+    #[test]
+    fn fingerprints_are_stable_and_change_only_for_the_edited_spline() {
+        let d = every_kind_doc();
+        let fps = |d: &Document| -> Vec<(String, String)> {
+            let bytes = package_of(d);
+            let pkg = read(&bytes).unwrap();
+            pkg.manifest.components.iter().map(|c| (c["id"].as_str().unwrap().to_string(), c["fingerprint"].as_str().unwrap().to_string())).collect()
+        };
+        let a = fps(&d);
+        assert_eq!(a, fps(&d), "same document, same fingerprints");
+        assert!(a.iter().all(|(_, f)| f.len() == 8 && f.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))));
+        let mut e = d.clone();
+        e.splines[2].points[1].x += 3.0;
+        let b = fps(&e);
+        let changed: Vec<&String> = a.iter().zip(&b).filter(|(x, y)| x.1 != y.1).map(|(x, _)| &x.0).collect();
+        assert_eq!(changed, [&format!("spline:{}", d.splines[2].uuid)], "only the moved spline changes");
+        // Independent recomputation from the manifest as parsed back.
+        let bytes = package_of(&d);
+        for c in &read(&bytes).unwrap().manifest.components {
+            assert_eq!(fingerprint_value(c), c["fingerprint"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn height_base_differs_from_height_only_near_splines() {
+        let d = every_kind_doc();
+        let bytes = package_of(&d);
+        let pkg = read(&bytes).unwrap();
+        let (h, b) = (heights(&pkg).unwrap(), height_base(&pkg).unwrap());
+        assert_eq!(b, d.composite_base().heights());
+        let s = d.spec;
+        let lines: Vec<(f32, Vec<[f32; 4]>)> = d.splines.iter().map(|sp| (sp.influence_radius() + 0.01, sp.polyline())).collect();
+        let near = |x: f32, z: f32| {
+            lines.iter().any(|(r, pl)| {
+                pl.windows(2).any(|w| {
+                    let (ex, ez) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    let l2 = (ex * ex + ez * ez).max(1e-9);
+                    let t = (((x - w[0][0]) * ex + (z - w[0][1]) * ez) / l2).clamp(0.0, 1.0);
+                    ((x - w[0][0] - ex * t).powi(2) + (z - w[0][1] - ez * t).powi(2)).sqrt() <= *r
+                })
+            })
+        };
+        let (mut far_diffs, mut near_diffs) = (0, 0);
+        for j in 0..s.rows {
+            for i in 0..s.columns {
+                let k = (j * s.columns + i) as usize;
+                let (x, z) = s.sample_xz(i, j);
+                if h[k] != b[k] {
+                    if near(x, z) {
+                        near_diffs += 1
+                    } else {
+                        far_diffs += 1
+                    }
+                }
+            }
+        }
+        assert_eq!(far_diffs, 0, "height equals height_base away from every spline");
+        assert!(near_diffs > 100, "splines change the terrain near them ({near_diffs})");
+        let mut none = d.clone();
+        none.splines.clear();
+        assert!(height_base(&read(&package_of(&none)).unwrap()).is_none(), "no spline, no height_base");
+    }
+
+    #[test]
+    fn revision_parent_and_manifest_schema() {
+        let mut d = every_kind_doc();
+        d.export_revision = 4;
+        let p = plan(&d, "x", &d.composite(), &vec![0; d.spec.sample_count()]);
+        assert_eq!(p.manifest.project["export_revision"], 5);
+        assert_eq!(p.manifest.project["revision_parent"], 4);
+        assert_eq!(p.manifest.schema, [SCHEMA_MAJOR, SCHEMA_MINOR]);
+    }
+
+    #[test]
+    fn schema_1_0_packages_read_and_migrate() {
+        // The committed 1.0 fixture (road v1, water level, mesh).
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/packages/tiny_valid.wfgworld");
+        let bytes = std::fs::read(path).unwrap();
+        let pkg = read(&bytes).unwrap();
+        assert_eq!(pkg.manifest.schema, [1, 0]);
+        assert!(height_base(&pkg).is_none());
+        let road = pkg.known.iter().find(|c| c.type_ == "path.road").unwrap();
+        assert_eq!((road.version, road.fingerprint.as_str()), (1, "unknown"));
+        let sp = splines(&pkg).remove(0).unwrap();
+        assert_eq!((sp.kind, sp.uuid.as_str(), sp.closed, sp.profile, sp.material), (SplineKind::Road, "2", false, SplineProfile::Smooth, None));
+        assert_eq!((sp.width, sp.falloff, sp.points.len()), (16.0, 12.0, 2));
+        assert_eq!((sp.points[0].x, sp.points[0].z, sp.points[0].y), (-40.0, 0.0, 30.0), "elevation becomes y");
+        // A 1.0 river with a bank, converted.
+        let c = Component {
+            id: "spline:17".into(),
+            type_: "water.river".into(),
+            version: 1,
+            required: false,
+            name: "Old river".into(),
+            transform: None,
+            params: json!({ "points": [{ "x": 0.0, "z": 0.0, "elevation": 9.0, "world_y": 9.0 }, { "x": 40.0, "z": 0.0, "elevation": 7.0, "world_y": 7.0 }],
+                "width": 24.0, "depth": 6.0, "bank": 16.0, "enabled": true, "curve": "catmull-rom" }),
+            payloads: vec![],
+            assets: vec![],
+            dependencies: vec![],
+            import: "bake_into_terrain".into(),
+            ownership: "package".into(),
+            status: Compatibility::Baked,
+            fingerprint: "unknown".into(),
+        };
+        let r = spline_from_block(&spline_block_of(&c).unwrap(), &c.name).unwrap();
+        assert_eq!((r.kind, r.uuid.as_str(), r.depth, r.falloff, r.points[1].y), (SplineKind::River, "17", 6.0, 16.0, 7.0));
+    }
+
+    #[test]
+    fn spline_limits_and_newer_schema_are_enforced() {
+        let d = every_kind_doc();
+        let comp = d.composite();
+        let mats = vec![0u8; d.spec.sample_count()];
+        let mut p = plan(&d, "x", &comp, &mats);
+        let template = p.manifest.components[1].clone();
+        let with = |mutate: &dyn Fn(&mut Value)| {
+            let mut v = template.clone();
+            v["id"] = json!("spline:extra");
+            mutate(&mut v);
+            let mut p = plan(&d, "x", &comp, &mats);
+            p.manifest.components.push(v);
+            encode(&p)
+        };
+        let pts = |n: usize| Value::Array((0..n).map(|k| json!({ "x": k as f64, "z": 0.0, "y": 0.0 })).collect());
+        assert!(read(&with(&|v| v["params"]["spline"]["points"] = pts(4096))).is_ok());
+        assert!(matches!(read(&with(&|v| v["params"]["spline"]["points"] = pts(4097))), Err(PackageError::Malformed(m)) if m.contains("4097")));
+        assert!(matches!(read(&with(&|v| v["params"]["spline"]["points"][0]["x"] = json!(2.0e6))), Err(PackageError::Malformed(_))));
+        assert!(matches!(read(&with(&|v| v["params"]["spline"]["kind"] = json!("canal"))), Err(PackageError::Malformed(_))));
+        for k in 0..2048 {
+            let mut v = template.clone();
+            v["id"] = json!(format!("spline:extra-{k}"));
+            p.manifest.components.push(v);
+        }
+        assert!(matches!(read(&encode(&p)), Err(PackageError::TooLarge(_))), "more than 2048 splines");
+        let mut newer = plan(&d, "x", &comp, &mats);
+        newer.manifest.schema = [1, 2];
+        assert!(matches!(read(&encode(&newer)), Err(PackageError::Version(_))));
+        newer.manifest.schema = [1, 0];
+        assert!(read(&encode(&newer)).is_ok(), "1.0 label accepted");
     }
 
     #[test]

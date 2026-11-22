@@ -153,7 +153,7 @@ pub fn commands() -> Vec<CommandInfo> {
         i(Command::RotateStamp(-15.0), "Stamp: rotate -15°", Some(K::new(n, Key::Comma))),
         i(Command::RotateStamp(15.0), "Stamp: rotate +15°", Some(K::new(n, Key::Period))),
         i(Command::SampleMaterial, "Sample material under cursor", Some(K::new(n, Key::I))),
-        i(Command::ApplyRamp, "Apply ramp / finish spline point", Some(K::new(n, Key::Enter))),
+        i(Command::ApplyRamp, "Apply ramp / finish spline", Some(K::new(n, Key::Enter))),
         i(Command::Quit, "Quit", None),
     ];
     for t in crate::tools::ALL {
@@ -179,7 +179,11 @@ pub struct EditorApp {
     pub comp: Heightfield,
     pub mats: Vec<u8>,
     pub bounds: HeightBounds,
-    pub polylines: Vec<(u64, Vec<[f32; 3]>)>,
+    pub polylines: Vec<(u64, Vec<astraeus_core::spline::Sample>)>,
+    /// Cached diagnostics per spline (rebuilt with the polylines).
+    pub diags: Vec<(u64, astraeus_core::spline::Diagnostics)>,
+    /// The spline whose points are being placed by clicking (cleared by Enter, Esc, tool change).
+    pub placing: Option<u64>,
     pub renderer: ViewportRenderer,
     pub texture: Option<egui::TextureId>,
     pub camera: astraeus_render::Camera,
@@ -256,6 +260,8 @@ impl EditorApp {
             comp,
             doc,
             polylines: vec![],
+            diags: vec![],
+            placing: None,
             renderer,
             texture: None,
             camera: Default::default(),
@@ -342,7 +348,9 @@ impl EditorApp {
     // ---------- document <-> caches ----------
 
     pub fn rebuild_polylines(&mut self) {
+        let spec = self.doc.spec;
         self.polylines = self.doc.splines.iter().map(|s| (s.id, s.polyline())).collect();
+        self.diags = self.doc.splines.iter().zip(&self.polylines).map(|(s, (_, pl))| (s.id, s.diagnostics_for(pl, Some(&spec)))).collect();
     }
 
     /// Re-evaluates the composite for `rect` and queues material, mask and GPU updates.
@@ -481,6 +489,9 @@ impl EditorApp {
             self.selected_spline = None;
             self.selected_point = None;
         }
+        if self.placing.is_some_and(|id| !self.doc.splines.iter().any(|s| s.id == id)) {
+            self.placing = None;
+        }
         if self.selected_mesh.is_some_and(|id| !self.doc.meshes.iter().any(|m| m.id == id)) {
             self.selected_mesh = None;
         }
@@ -520,6 +531,7 @@ impl EditorApp {
         self.frame_pending = true;
         self.selected_spline = None;
         self.selected_point = None;
+        self.placing = None;
         self.selected_mesh = None;
         self.ramp = Default::default();
         if let Some(p) = &path {
@@ -1028,6 +1040,7 @@ impl EditorApp {
                     return;
                 }
                 self.tool = t;
+                self.placing = None;
                 if t != ToolId::Ramp {
                     self.ramp = Default::default();
                 }
@@ -1185,7 +1198,7 @@ impl EditorApp {
             }
             Command::ApplyRamp => match self.tool {
                 ToolId::Ramp => crate::viewport::apply_ramp(self),
-                ToolId::Road | ToolId::River => self.selected_point = None,
+                ToolId::Spline(_) => self.finish_spline(false),
                 _ => {}
             },
         }
@@ -1214,7 +1227,7 @@ impl EditorApp {
 
     fn delete_selected(&mut self) {
         match (self.tool, self.selected_spline, self.selected_point) {
-            (ToolId::Road | ToolId::River, Some(sid), Some(pi)) => {
+            (ToolId::Spline(_), Some(sid), Some(pi)) => {
                 self.edit("Delete control point", |d| {
                     if let Some(s) = d.splines.iter_mut().find(|s| s.id == sid)
                         && pi < s.points.len() {
@@ -1223,7 +1236,7 @@ impl EditorApp {
                 });
                 self.selected_point = None;
             }
-            (ToolId::Road | ToolId::River, Some(sid), None) => {
+            (ToolId::Spline(_), Some(sid), None) => {
                 self.edit("Delete spline", |d| d.splines.retain(|s| s.id != sid));
                 self.selected_spline = None;
             }

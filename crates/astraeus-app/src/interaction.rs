@@ -29,6 +29,8 @@ pub struct PointerFrame {
     pub alt: bool,
     pub focused: bool,
     pub escape: bool,
+    /// The primary button completed a double click this frame.
+    pub double_click: bool,
     /// Pen pressure when available.
     pub pressure: Option<f32>,
 }

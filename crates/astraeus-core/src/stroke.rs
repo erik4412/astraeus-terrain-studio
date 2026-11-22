@@ -123,7 +123,7 @@ impl Stroke {
         x: f32,
         z: f32,
         t: f64,
-        polylines: &[(u64, Vec<[f32; 3]>)],
+        polylines: &[(u64, Vec<crate::spline::Sample>)],
     ) {
         if !(x.is_finite() && z.is_finite() && t.is_finite()) {
             return;
@@ -173,7 +173,7 @@ impl Stroke {
         w
     }
 
-    fn dab(&mut self, doc: &mut Document, comp: &mut Heightfield, cx: f32, cz: f32, dt: f64, polylines: &[(u64, Vec<[f32; 3]>)]) {
+    fn dab(&mut self, doc: &mut Document, comp: &mut Heightfield, cx: f32, cz: f32, dt: f64, polylines: &[(u64, Vec<crate::spline::Sample>)]) {
         if dt <= 0.0 {
             return;
         }

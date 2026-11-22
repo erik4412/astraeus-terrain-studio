@@ -27,7 +27,7 @@ use crate::erosion::{HydraulicParams, ThermalParams};
 use crate::heightfield::{Heightfield, MAX_ABS_COORD, Rect, TerrainSpec};
 use crate::material::{self, Material, MaterialRule, NO_OVERRIDE};
 use crate::noise::NoiseParams;
-use crate::spline::Spline;
+use crate::spline::{Sample, Spline};
 use crate::tiles::TiledRaster;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,7 +328,7 @@ impl Document {
 
     /// Recomputes the composite for `rect` (layers, then splines). Large regions
     /// are split into row bands evaluated in parallel; the result is identical.
-    pub fn evaluate(&self, rect: Rect, out: &mut Heightfield, polylines: &[(u64, Vec<[f32; 3]>)]) {
+    pub fn evaluate(&self, rect: Rect, out: &mut Heightfield, polylines: &[(u64, Vec<Sample>)]) {
         let rect = rect.intersect(self.spec.full_rect());
         if rect.is_empty() {
             return;
@@ -338,7 +338,7 @@ impl Document {
         }
     }
 
-    fn evaluate_values(&self, rect: Rect, polylines: &[(u64, Vec<[f32; 3]>)]) -> Vec<f32> {
+    fn evaluate_values(&self, rect: Rect, polylines: &[(u64, Vec<Sample>)]) -> Vec<f32> {
         let mut buf = Vec::new();
         self.compose_layers(rect, &mut buf);
         let mut prot: Option<Vec<f32>> = None;
@@ -360,6 +360,13 @@ impl Document {
             *v = if v.is_finite() { v.clamp(-MAX_ABS_COORD, MAX_ABS_COORD) } else { 0.0 };
         }
         buf
+    }
+
+    /// The composite before spline modifiers (layers only), clamped like the full composite.
+    pub fn composite_base(&self) -> Heightfield {
+        let mut h = Heightfield::flat(self.spec, 0.0).expect("spec valid");
+        self.evaluate_layers_only(self.spec.full_rect(), &mut h);
+        h
     }
 
     /// Full composite.
@@ -441,11 +448,23 @@ impl Document {
             (vec![], vec![])
         };
         let w = rect.width() as usize;
+        // Spline materials (later splines win) sit between painted overrides and rules.
+        let mut spl: Option<Vec<u8>> = None;
+        for sp in self.splines.iter().filter(|s| s.enabled && s.material.is_some()) {
+            if sp.bounds(&s).is_none_or(|b| b.intersect(rect).is_empty()) {
+                continue;
+            }
+            sp.paint_material(&s, rect, spl.get_or_insert_with(|| vec![NO_OVERRIDE; w * rect.height() as usize]), &sp.polyline());
+        }
         for j in rect.y0..rect.y1 {
             for i in rect.x0..rect.x1 {
                 let k = (j - rect.y0) as usize * w + (i - rect.x0) as usize;
                 if paint[k] != NO_OVERRIDE {
                     out.push(paint[k]);
+                    continue;
+                }
+                if let Some(m) = spl.as_ref().map(|m| m[k]).filter(|m| *m != NO_OVERRIDE) {
+                    out.push(m);
                     continue;
                 }
                 let h = composite.get(i, j);

@@ -1,10 +1,11 @@
-//! Project container version 3: the full editable [`Document`] (v3 adds project ID,
-//! export revision and heightmap import provenance to the v2 manifest).
+//! Project container version 4: the full editable [`Document`] (v3 added project ID,
+//! export revision and heightmap import provenance to the v2 manifest; v4 stores the
+//! unified spline model: kinds, uuid, falloff, profile, material, per-point width and handles).
 //!
 //! Layout (integers little-endian):
 //! ```text
 //! 16 bytes  magic "ASTRAEUS-PROJECT"
-//! u32       container version (2 or 3)
+//! u32       container version (2, 3 or 4)
 //! u32       manifest length N (≤ 16 MiB)
 //! N bytes   manifest, UTF-8 JSON
 //! u32       CRC-32 of the manifest
@@ -15,7 +16,9 @@
 //! CRC-32. Chunks must lie inside the blob and the blob must end exactly at
 //! the last chunk. Version 1 files (base heights only) are read and migrated
 //! to a document with one empty sculpt layer; version 2 reads with a new project ID;
-//! saving always writes version 3.
+//! versions 2 and 3 hold the old `Road(..)` / `River(..)` splines, which `Spline`'s
+//! deserialiser migrates (the identity of a migrated spline is its numeric id, matching
+//! the `spline:<id>` it was exported under); saving always writes version 4.
 
 use std::path::Path;
 
@@ -26,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::{self, MAGIC, ProjectError, save_bytes_atomically};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 const MAX_MANIFEST: usize = 16 << 20;
 const MAX_LAYERS: usize = 256;
 
@@ -210,7 +213,7 @@ pub fn decode_document(bytes: &[u8]) -> Result<(Document, u32), ProjectError> {
             let h = format::decode_project(bytes)?;
             Ok((Document::from_base(&h), 1))
         }
-        2 | 3 => decode_v2(bytes).map(|d| (d, version)),
+        2..=4 => decode_v2(bytes).map(|d| (d, version)),
         v => Err(ProjectError::UnsupportedVersion(v)),
     }
 }
@@ -314,6 +317,14 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
     if ids.windows(2).any(|w| w[0] == w[1]) || ids.last().is_some_and(|&mx| mx >= m.next_id) {
         return Err(bad("object identifiers are inconsistent"));
     }
+    if m.splines.len() > astraeus_core::spline::MAX_SPLINES {
+        return Err(bad("too many splines"));
+    }
+    let mut uuids: Vec<&str> = m.splines.iter().map(|s| s.uuid.as_str()).collect();
+    uuids.sort();
+    if uuids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(bad("spline identities are not unique"));
+    }
     for s in &m.splines {
         s.validate().map_err(|e| bad(format!("spline '{}': {e}", s.name)))?;
     }
@@ -407,13 +418,11 @@ mod tests {
         d.material_paint.set(5, 6, Material::Snow.index());
         d.material_rules.push(MaterialRule { min_slope_deg: 30.0, ..MaterialRule::new(Material::Rock) });
         let sid = d.alloc_id();
-        d.splines.push(Spline {
-            id: sid,
-            name: "Road".into(),
-            kind: SplineKind::default_road(),
-            points: vec![ControlPoint { x: -50.0, z: 0.0, y: 20.0 }, ControlPoint { x: 50.0, z: 10.0, y: 25.0 }],
-            enabled: true,
-        });
+        let mut road = Spline::new(sid, SplineKind::Road, "Road", ControlPoint::new(-50.0, 0.0, 20.0));
+        road.points.push(ControlPoint { width: Some(9.0), handle_in: Some([-5.0, 0.0, 2.0]), ..ControlPoint::new(50.0, 10.0, 25.0) });
+        road.material = Some(Material::Asphalt);
+        road.settings.extra.insert("future".into(), serde_json::json!(1));
+        d.splines.push(road);
         let mid = d.alloc_id();
         d.meshes.push(MeshObject {
             id: mid,
@@ -449,7 +458,7 @@ mod tests {
     fn v2_round_trip_preserves_everything() {
         let d = rich_doc();
         let (e, v) = decode_document(&encode_document(&d)).ok().unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         assert_eq!((d.project_id.clone(), d.imports.clone()), (e.project_id.clone(), e.imports.clone()));
         assert_eq!(bits(&d), bits(&e));
         assert_eq!(d.base.to_vec(), e.base.to_vec());
@@ -466,6 +475,48 @@ mod tests {
         assert_eq!(d.splines, e.splines);
         assert_eq!(d.meshes, e.meshes);
         assert_eq!((d.water_level, d.selection_active, d.active_layer, d.next_id), (e.water_level, e.selection_active, e.active_layer, e.next_id));
+    }
+
+    /// Rewrites a freshly encoded project as the previous (version 3) writer produced it:
+    /// splines as `Road(..)` / `River(..)` with only the old fields.
+    fn as_v3(doc: &Document) -> Vec<u8> {
+        let good = encode_document(doc);
+        let mlen = u32::from_le_bytes(good[20..24].try_into().unwrap()) as usize;
+        let mut m: serde_json::Value = serde_json::from_slice(&good[24..24 + mlen]).unwrap();
+        m["format_version"] = 3.into();
+        m["splines"] = serde_json::json!([
+            { "id": 8, "name": "Road 1", "kind": { "Road": { "width": 18.0, "shoulder": 10.0, "max_grade_pct": 9.0, "min_radius": 33.0 } },
+              "points": [{ "x": -50.0, "z": 0.0, "y": 20.0 }, { "x": 50.0, "z": 10.0, "y": 25.0 }], "enabled": true },
+            { "id": 9, "name": "River 1", "kind": { "River": { "width": 24.0, "depth": 6.0, "bank": 16.0 } },
+              "points": [{ "x": 0.0, "z": -50.0, "y": 30.0 }, { "x": 0.0, "z": 50.0, "y": 20.0 }], "enabled": false }
+        ]);
+        m["next_id"] = 100.into();
+        let json = serde_json::to_vec_pretty(&m).unwrap();
+        let mut out = good[..16].to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&crc32fast::hash(&json).to_le_bytes());
+        out.extend_from_slice(&good[24 + mlen + 4..]);
+        out
+    }
+
+    #[test]
+    fn version_3_projects_with_road_and_river_splines_still_load() {
+        let mut d = rich_doc();
+        d.splines.clear();
+        let (e, v) = decode_document(&as_v3(&d)).ok().expect("v3 project loads");
+        assert_eq!(v, 3);
+        let (road, river) = (&e.splines[0], &e.splines[1]);
+        assert_eq!((road.kind, road.width, road.falloff, road.settings.max_grade_pct, road.settings.min_radius), (SplineKind::Road, 18.0, 10.0, 9.0, 33.0));
+        assert_eq!((river.kind, river.width, river.depth, river.falloff, river.enabled), (SplineKind::River, 24.0, 6.0, 16.0, false));
+        assert_eq!((road.uuid.as_str(), river.uuid.as_str()), ("8", "9"), "migrated identity matches the old spline:<id> export id");
+        assert_eq!(road.points.len(), 2);
+        // Saving migrates to the current version, and the result is stable.
+        let (f, v) = decode_document(&encode_document(&e)).ok().unwrap();
+        assert_eq!(v, 4);
+        assert_eq!(f.splines, e.splines);
+        assert_eq!(bits(&f), bits(&e));
     }
 
     #[test]
@@ -492,7 +543,7 @@ mod tests {
             cases.push((name, b));
         }
         let mut v3 = good.clone();
-        v3[16] = 4;
+        v3[16] = 5;
         cases.push(("future version", v3));
         for (name, b) in cases {
             assert!(decode_document(&b).is_err(), "{name} accepted");

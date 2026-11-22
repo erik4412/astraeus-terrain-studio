@@ -9,14 +9,18 @@
 //! paint materials and rules -> procedural noise layer -> cancel an erosion run
 //! -> cancel a heightmap import -> import an 8-bit map as a layer -> undo
 //! everything / redo everything -> save, fail a save, reopen -> export standard
-//! files -> export a Worldforger package and parse/validate it -> generated Luau.
+//! everything / redo everything -> save, fail a save, reopen -> export standard
+//! files -> export a Worldforger package (revision 1: materials, water level, road, river,
+//! path, ridge, mesh) and parse/validate it -> edit (move a road point, change the river
+//! width, delete the ridge, add a valley) and export revision 2, then check that only the
+//! edited components' fingerprints changed -> generated Luau.
 
 use std::path::PathBuf;
 
 use astraeus_core::material::{Material, MaterialRule};
 use astraeus_core::noise::NoiseParams;
 use astraeus_core::ops::{OperationSpec, Scope};
-use astraeus_core::{FlattenTarget, Heightfield, TerrainSpec, Tool};
+use astraeus_core::{FlattenTarget, Heightfield, SplineKind, TerrainSpec, Tool};
 use astraeus_project::export::{ExportSettings, Resolution};
 use eframe::egui;
 use glam::Vec3;
@@ -39,6 +43,10 @@ enum Input {
     Stroke { path: &'static [(f32, f32)], shift: bool, ctrl: bool, escape_at: Option<u32> },
     /// A press/release pair at each world point.
     Clicks { points: &'static [(f32, f32)] },
+    /// Clicks whose last two points coincide, with a double-click reported on the final release.
+    ClicksDouble { points: &'static [(f32, f32)] },
+    /// Clicks, then Esc.
+    ClicksEscape { points: &'static [(f32, f32)] },
 }
 
 struct Step {
@@ -56,6 +64,9 @@ const PROTECT: &[(f32, f32)] = &[(-600.0, 250.0), (-400.0, 250.0), (-500.0, 170.
 const ACROSS_BASE: &[(f32, f32)] = &[(-760.0, 250.0), (-240.0, 250.0)];
 const ROAD: &[(f32, f32)] = &[(-500.0, 250.0), (-200.0, 150.0), (100.0, 100.0), (300.0, 200.0)];
 const RIVER: &[(f32, f32)] = &[(-900.0, -600.0), (-400.0, -450.0), (100.0, -600.0), (800.0, -650.0)];
+const PATH: &[(f32, f32)] = &[(-300.0, -250.0), (-150.0, -150.0), (0.0, -250.0), (150.0, -150.0)];
+const RIDGE: &[(f32, f32)] = &[(150.0, 300.0), (300.0, 380.0), (450.0, 300.0), (600.0, 380.0), (600.0, 380.0)];
+const CANCEL_SPLINE: &[(f32, f32)] = &[(-150.0, -400.0), (50.0, -380.0)];
 const SNOW: &[(f32, f32)] = &[(250.0, -250.0), (350.0, -150.0)];
 const CANCEL: &[(f32, f32)] = &[(-100.0, -200.0), (100.0, -200.0)];
 const RAMP: &[(f32, f32)] = &[(-300.0, 500.0), (100.0, 500.0)];
@@ -87,6 +98,9 @@ fn steps() -> Vec<Step> {
         s("cancel stroke with Esc", 40, Input::Stroke { path: CANCEL, shift: false, ctrl: false, escape_at: Some(30) }),
         s("road", 10, Input::Clicks { points: ROAD }),
         s("river", 10, Input::Clicks { points: RIVER }),
+        s("path", 10, Input::Clicks { points: PATH }),
+        s("ridge", 12, Input::ClicksDouble { points: RIDGE }),
+        s("cancel spline with Esc", 10, Input::ClicksEscape { points: CANCEL_SPLINE }),
         s("paint snow", 40, stroke(SNOW, false, false)),
         s("material rules", 2, Input::Idle),
         s("procedural noise", 600, Input::Idle),
@@ -104,6 +118,7 @@ fn steps() -> Vec<Step> {
         s("save and reopen", 3, Input::Idle),
         s("export", 3, Input::Idle),
         s("export package", 3, Input::Idle),
+        s("revision 2 package", 3, Input::Idle),
         s("export luau", 3, Input::Idle),
         s("end", 1, Input::Idle),
     ]
@@ -128,6 +143,7 @@ pub struct Script {
     import_phase: u8,
     import_heights: Vec<f32>,
     outputs: Vec<(&'static str, u64)>,
+    splines_before_cancel: usize,
 }
 
 /// Asymmetric 16-bit demo terrain: distinct corners (min X, min Z) 2000, (max X, min Z) 11000,
@@ -177,6 +193,7 @@ impl Script {
             import_phase: 0,
             import_heights: vec![],
             outputs: vec![],
+            splines_before_cancel: 0,
         }
     }
 
@@ -217,10 +234,15 @@ impl Script {
                 f.ctrl = ctrl;
                 f.escape = escape_at == Some(k);
             }
-            Input::Clicks { points } => {
+            Input::Clicks { points } | Input::ClicksDouble { points } | Input::ClicksEscape { points } => {
                 if ((k / 2) as usize) < points.len() {
                     f.primary_down = k % 2 == 0;
                     f.primary_pressed = k % 2 == 0;
+                }
+                match step.input {
+                    Input::ClicksDouble { points } => f.double_click = k as usize == 2 * points.len() - 1,
+                    Input::ClicksEscape { points } => f.escape = k as usize == 2 * points.len() + 1,
+                    _ => {}
                 }
             }
         }
@@ -270,7 +292,9 @@ impl Script {
                 let (a, b) = (path[i], path[i + 1]);
                 self.world_to_screen(app, a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u)
             }
-            Input::Clicks { points } => points.get((k / 2) as usize).and_then(|p| self.world_to_screen(app, p.0, p.1)),
+            Input::Clicks { points } | Input::ClicksDouble { points } | Input::ClicksEscape { points } => {
+                points.get((k / 2) as usize).and_then(|p| self.world_to_screen(app, p.0, p.1))
+            }
             _ => None,
         };
     }
@@ -396,24 +420,58 @@ impl Script {
             "road" => {
                 let same = self.mark.as_ref() == Some(&bits(&app.comp));
                 self.check("Esc cancels a stroke and restores the terrain exactly", same && app.op.is_none(), "");
-                app.run(tool(ToolId::Road));
+                app.run(tool(ToolId::Spline(SplineKind::Road)));
                 app.selected_spline = None;
             }
             "river" => {
-                let ok = app.doc.splines.iter().any(|s| matches!(s.kind, astraeus_core::SplineKind::Road(_)) && s.points.len() == ROAD.len());
+                let ok = app.doc.splines.iter().any(|s| s.kind == SplineKind::Road && s.points.len() == ROAD.len());
                 self.check("road created by clicking", ok, format!("{} splines", app.doc.splines.len()));
-                app.run(tool(ToolId::River));
+                app.run(crate::app::Command::ApplyRamp);
+                self.check("Enter finishes the spline being placed", app.placing.is_none(), "");
+                app.run(tool(ToolId::Spline(SplineKind::River)));
                 app.selected_spline = None;
             }
-            "paint snow" => {
+            "path" => {
                 let ok = app
                     .doc
                     .splines
                     .iter()
-                    .find(|s| matches!(s.kind, astraeus_core::SplineKind::River(_)))
+                    .find(|s| s.kind == SplineKind::River)
                     .is_some_and(|r| r.points.len() == RIVER.len() && r.points.windows(2).all(|w| w[1].y <= w[0].y));
                 self.check("river created, flowing downhill", ok, "");
-                self.protected_unchanged(app, "protected samples unchanged by road and river");
+                app.run(crate::app::Command::ApplyRamp);
+                app.run(tool(ToolId::Spline(SplineKind::Path)));
+                app.selected_spline = None;
+            }
+            "ridge" => {
+                let ok = app.doc.splines.iter().any(|s| s.kind == SplineKind::Path && s.points.len() == PATH.len());
+                self.check("path created by clicking", ok, "");
+                app.run(crate::app::Command::ApplyRamp);
+                app.run(tool(ToolId::Spline(SplineKind::Ridge)));
+                app.selected_spline = None;
+            }
+            "cancel spline with Esc" => {
+                let ok = app.doc.splines.iter().any(|s| s.kind == SplineKind::Ridge && s.points.len() == RIDGE.len() - 1);
+                self.check("double-click finishes a ridge without adding a point", ok && app.placing.is_none(), format!("{} splines", app.doc.splines.len()));
+                self.splines_before_cancel = app.doc.splines.len();
+                app.run(tool(ToolId::Spline(SplineKind::Valley)));
+                app.selected_spline = None;
+            }
+            "paint snow" => {
+                let ok = app.doc.splines.len() == self.splines_before_cancel && app.placing.is_none() && app.doc.splines.iter().all(|s| s.kind != SplineKind::Valley);
+                self.check("Esc cancels the spline being placed", ok, format!("{} splines", app.doc.splines.len()));
+                self.protected_unchanged(app, "protected samples unchanged by splines");
+                app.edit("Spline materials", |d| {
+                    for s in &mut d.splines {
+                        match s.kind {
+                            SplineKind::Road => s.material = Some(Material::Asphalt),
+                            SplineKind::River => s.material = Some(Material::Mud),
+                            SplineKind::Path => s.material = Some(Material::Cobblestone),
+                            _ => {}
+                        }
+                    }
+                    d.water_level = Some(30.0);
+                });
                 app.run(tool(ToolId::Material));
                 app.paint_material = Material::Snow;
                 app.brush.radius = 60.0 * sc;
@@ -552,7 +610,7 @@ impl Script {
                             && d.meshes == app.doc.meshes;
                         let prov = d.imports == app.doc.imports && d.imports.len() == 2 && d.project_id == app.doc.project_id;
                         self.check("reopen preserves import provenance (2 records) and project ID", prov, format!("{} records", d.imports.len()));
-                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 3 && same, format!("{saved:?}"));
+                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 4 && same, format!("{saved:?}"));
                         app.replace_document(d, Some(p), v);
                         let again = bits(&app.comp) == bits(&c);
                         self.check("reopened project evaluates identically in the editor", again, "");
@@ -602,6 +660,15 @@ impl Script {
                         let world = pkg.manifest.world.samples == [s.columns, s.rows] && pkg.manifest.world.origin == s.origin;
                         self.check("package parses; heights bit-exact, materials equal", same_h && same_m, format!("{} bytes in {ms:.0} ms", bytes.len()));
                         self.check("package manifest: project ID, revision, samples and origin", id && rev && world, format!("{} components", pkg.manifest.components.len()));
+                        let fp_ok = pkg.manifest.components.iter().all(|c| wfg::fingerprint_value(c) == c["fingerprint"].as_str().unwrap_or(""));
+                        let parsed = wfg::splines(&pkg);
+                        let blocks = parsed.len() == app.doc.splines.len()
+                            && parsed.iter().all(|s| s.is_ok())
+                            && app.doc.splines.iter().all(|d| parsed.iter().flatten().any(|s| s.uuid == d.uuid && s.kind == d.kind && s.points.len() == d.points.len()));
+                        let base = wfg::height_base(&pkg);
+                        let base_ok = base.as_ref().is_some_and(|b| b.len() == h.len() && b.iter().zip(&h).any(|(a, c)| a != c));
+                        let schema = pkg.manifest.schema == [1, 1] && pkg.manifest.project["revision_parent"].is_null();
+                        self.check("package 1.1: schema, fingerprints recompute, spline blocks parse, height_base differs from height", schema && fp_ok && blocks && base_ok, format!("{} spline components; schema {schema}, fingerprints {fp_ok}, blocks {blocks}, height_base {base_ok}", parsed.len()));
                     }
                     Err(e) => self.check("package parses", false, e.to_string()),
                 }
@@ -611,6 +678,7 @@ impl Script {
                 self.check("corrupted package byte is rejected by checksum", wfg::read(&bad).is_err(), "");
                 self.check("truncated package is rejected", wfg::read(&bytes[..n - 1]).is_err(), "");
             }
+            "revision 2 package" => self.revision_two(app),
             "export luau" => {
                 let mats = app.resolved_materials();
                 match astraeus_project::luau::generate(&app.doc.project_id, app.doc.export_revision, "Self-test world", &app.comp, &mats, app.doc.water_level) {
@@ -627,6 +695,68 @@ impl Script {
             }
             _ => {}
         }
+    }
+
+    /// Edits the world (move a road point, change the river width, delete the ridge, add a valley), exports
+    /// revision 2 next to revision 1 and checks that only the edited components' fingerprints changed.
+    fn revision_two(&mut self, app: &mut EditorApp) {
+        use astraeus_core::{ControlPoint, Spline};
+        use astraeus_project::wfg;
+        let r1 = std::fs::read(self.dir.join("demo.wfgworld")).unwrap_or_default();
+        let uuid_of = |app: &EditorApp, k: SplineKind| app.doc.splines.iter().find(|s| s.kind == k).map(|s| s.uuid.clone()).unwrap_or_default();
+        let (road, river, ridge, path) = (uuid_of(app, SplineKind::Road), uuid_of(app, SplineKind::River), uuid_of(app, SplineKind::Ridge), uuid_of(app, SplineKind::Path));
+        let sc = self.scale;
+        app.edit("Move road point", |d| {
+            if let Some(s) = d.splines.iter_mut().find(|s| s.kind == SplineKind::Road) {
+                s.points[1].x += 12.0 * (d.spec.spacing / 4.0);
+            }
+        });
+        app.edit("Change river width", |d| {
+            if let Some(s) = d.splines.iter_mut().find(|s| s.kind == SplineKind::River) {
+                s.width += 6.0;
+            }
+        });
+        app.edit("Delete ridge", |d| d.splines.retain(|s| s.kind != SplineKind::Ridge));
+        let mut valley = String::new();
+        app.edit("Add valley", |d| {
+            let id = d.alloc_id();
+            let mut s = Spline::new(id, SplineKind::Valley, "Valley 1", ControlPoint::new(-200.0 * sc, 500.0 * sc, 0.0));
+            s.points.push(ControlPoint::new(100.0 * sc, 560.0 * sc, 0.0));
+            valley = s.uuid.clone();
+            d.splines.push(s);
+        });
+        let mats = app.resolved_materials();
+        let plan = wfg::plan(&app.doc, "Self-test world", &app.comp, &mats);
+        let p2 = self.dir.join("demo-r2.wfgworld");
+        let written = wfg::write(&p2, &plan);
+        app.package_written(p2.clone(), written.as_ref().map(|n| *n).map_err(|e| e.to_string()));
+        let r2 = std::fs::read(&p2).unwrap_or_default();
+        self.outputs.push(("demo-r2.wfgworld", r2.len() as u64));
+        let (Ok(a), Ok(b)) = (wfg::read(&r1), wfg::read(&r2)) else {
+            self.check("revision 1 and 2 packages parse", false, "");
+            return;
+        };
+        let fps = |p: &wfg::Package| -> std::collections::BTreeMap<String, String> {
+            p.manifest.components.iter().map(|c| (c["id"].as_str().unwrap_or("").to_string(), c["fingerprint"].as_str().unwrap_or("").to_string())).collect()
+        };
+        let (fa, fb) = (fps(&a), fps(&b));
+        let id = |u: &str| format!("spline:{u}");
+        let changed: Vec<&String> = fa.iter().filter(|(k, v)| fb.get(*k).is_some_and(|w| w != *v)).map(|(k, _)| k).collect();
+        let expected = [id(&road), id(&river)];
+        let only_expected = changed.len() == 2 && expected.iter().all(|e| changed.contains(&e));
+        let detail = format!("changed {changed:?}; removed {:?}; added {:?}", fa.keys().filter(|k| !fb.contains_key(*k)).collect::<Vec<_>>(), fb.keys().filter(|k| !fa.contains_key(*k)).collect::<Vec<_>>());
+        self.check("revision 2: only the moved road and the widened river changed fingerprint", only_expected, detail);
+        let touched = [id(&road), id(&river), id(&ridge), id(&valley)];
+        let others_same = fa.iter().filter(|(k, _)| !touched.contains(k)).all(|(k, v)| fb.get(k) == Some(v));
+        let removed = fa.contains_key(&id(&ridge)) && !fb.contains_key(&id(&ridge));
+        let added = !fa.contains_key(&id(&valley)) && fb.contains_key(&id(&valley));
+        self.check("revision 2: ridge removed, valley added, path/water/mesh/material rules unchanged", removed && added && others_same, "");
+        let same_ids = [&road, &river, &path].iter().all(|u| fa.contains_key(&id(u)) && fb.contains_key(&id(u)));
+        let rev = b.manifest.project["export_revision"] == 2 && b.manifest.project["revision_parent"] == 1 && a.manifest.project["export_revision"] == 1;
+        self.check("revision 2: spline identities stable, revision 2 with parent 1", same_ids && rev, format!("{} -> {}", a.manifest.project["export_revision"], b.manifest.project["export_revision"]));
+        let (ha, hb) = (wfg::heights(&a).unwrap_or_default(), wfg::heights(&b).unwrap_or_default());
+        let base_same = wfg::height_base(&a).is_some() && wfg::height_base(&a) == wfg::height_base(&b);
+        self.check("revision 2: terrain.height changed, terrain.height_base identical", ha != hb && base_same, "");
     }
 
     /// Returns false when finished.

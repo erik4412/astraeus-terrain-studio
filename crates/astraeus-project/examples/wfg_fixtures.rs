@@ -21,7 +21,9 @@ fn main() {
     d.project_id = "0123456789abcdef0123456789abcdef".into();
     d.water_level = Some(25.0);
     let id = d.alloc_id();
-    d.splines.push(Spline { id, name: "Road 1".into(), kind: SplineKind::default_road(), points: vec![ControlPoint { x: -40.0, z: 0.0, y: 30.0 }, ControlPoint { x: 40.0, z: 10.0, y: 40.0 }], enabled: true });
+    let mut road = Spline::new(id, SplineKind::Road, "Road 1", ControlPoint::new(-40.0, 0.0, 30.0));
+    road.points.push(ControlPoint::new(40.0, 10.0, 40.0));
+    d.splines.push(road);
     let id = d.alloc_id();
     d.meshes.push(MeshObject { id, name: "Rock".into(), path: "rock.obj".into(), position: [5.0, 50.0, 5.0], rotation_deg: [0.0; 3], scale: [1.0; 3], visible: true });
     let comp = d.composite();
@@ -86,6 +88,9 @@ fn main() {
     bytes.extend_from_slice(&compact);
     bytes.extend_from_slice(&tp.heights);
     bytes.extend_from_slice(&tp.materials);
+    if let Some(b) = &tp.height_base {
+        bytes.extend_from_slice(b);
+    }
     assert!(wfg::read(&bytes).is_ok());
     write("tiny_valid", bytes);
     let g = luau::generate(&d.project_id, 1, "Fixture world", &comp, &mats, d.water_level).unwrap();

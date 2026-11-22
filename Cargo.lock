@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "astraeus-app"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "astraeus-core",
  "astraeus-project",
@@ -211,14 +211,15 @@ dependencies = [
 
 [[package]]
 name = "astraeus-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "astraeus-project"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "astraeus-core",
  "crc32fast",
@@ -233,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "astraeus-render"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "astraeus-core",
  "bytemuck",

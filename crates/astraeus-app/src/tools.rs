@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use astraeus_core::Tool;
+use astraeus_core::{SplineKind, Tool};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolId {
@@ -12,8 +12,8 @@ pub enum ToolId {
     SelectRect,
     SelectBrush,
     Protect,
-    Road,
-    River,
+    /// Click-to-place spline of one kind (road, path, river, ridge, valley, custom).
+    Spline(SplineKind),
     Material,
     Objects,
 }
@@ -39,7 +39,7 @@ impl Group {
     }
 }
 
-pub const ALL: [ToolId; 16] = [
+pub const ALL: [ToolId; 20] = [
     ToolId::Sculpt(Tool::RaiseLower),
     ToolId::Sculpt(Tool::Smooth),
     ToolId::Sculpt(Tool::Flatten),
@@ -52,8 +52,12 @@ pub const ALL: [ToolId; 16] = [
     ToolId::SelectRect,
     ToolId::SelectBrush,
     ToolId::Protect,
-    ToolId::Road,
-    ToolId::River,
+    ToolId::Spline(SplineKind::Road),
+    ToolId::Spline(SplineKind::Path),
+    ToolId::Spline(SplineKind::River),
+    ToolId::Spline(SplineKind::Ridge),
+    ToolId::Spline(SplineKind::Valley),
+    ToolId::Spline(SplineKind::Custom),
     ToolId::Material,
     ToolId::Objects,
 ];
@@ -63,7 +67,7 @@ impl ToolId {
         match self {
             ToolId::Sculpt(_) | ToolId::Ramp | ToolId::Stamp => Group::Sculpt,
             ToolId::SelectRect | ToolId::SelectBrush | ToolId::Protect => Group::Select,
-            ToolId::Road | ToolId::River => Group::Splines,
+            ToolId::Spline(_) => Group::Splines,
             ToolId::Material => Group::Materials,
             ToolId::Objects => Group::Objects,
         }
@@ -77,8 +81,7 @@ impl ToolId {
             ToolId::SelectRect => "Rectangle select",
             ToolId::SelectBrush => "Brush select",
             ToolId::Protect => "Protection mask",
-            ToolId::Road => "Road",
-            ToolId::River => "River",
+            ToolId::Spline(k) => k.label(),
             ToolId::Material => "Paint material",
             ToolId::Objects => "Objects",
         }
@@ -100,8 +103,12 @@ impl ToolId {
             ToolId::SelectRect => X,
             ToolId::SelectBrush => B,
             ToolId::Protect => P,
-            ToolId::Road => R,
-            ToolId::River => V,
+            ToolId::Spline(SplineKind::Road) => R,
+            ToolId::Spline(SplineKind::River) => V,
+            ToolId::Spline(SplineKind::Path) => N,
+            ToolId::Spline(SplineKind::Ridge) => E,
+            ToolId::Spline(SplineKind::Valley) => Y,
+            ToolId::Spline(SplineKind::Custom) => C,
             ToolId::Material => M,
             ToolId::Objects => Q,
         }
@@ -126,8 +133,12 @@ impl ToolId {
             ToolId::SelectRect => "Drag a rectangle to select terrain.\nShift: add · Ctrl: subtract · soft edge from Feather.\nSelections limit sculpting and procedural operations.",
             ToolId::SelectBrush => "Paint the selection. Ctrl: erase.\nSelections limit sculpting and procedural operations.",
             ToolId::Protect => "Paint protection. Ctrl: erase.\nProtected terrain is never changed by sculpting, splines or procedural operations.",
-            ToolId::Road => "Click to add road points; drag points to move; click a segment to insert.\nDelete removes the selected point · Enter finishes.\nRoads grade the terrain until baked.",
-            ToolId::River => "Click to add river points (upstream first); drag to move.\nPoint elevation = water surface. Rivers only carve.\nWater is preview only.",
+            ToolId::Spline(SplineKind::Road) => "Click to add road points · Enter or double-click finishes · Esc cancels a spline in progress.\nDrag points to move; click the curve to insert a point; Delete removes the selected point.\nRoads grade the terrain to their elevation profile. Splines stay editable until baked.",
+            ToolId::Spline(SplineKind::Path) => "Click to add path points · Enter or double-click finishes · Esc cancels a spline in progress.\nDrag points to move; click the curve to insert a point; Delete removes the selected point.\nPaths are narrow roads that grade the terrain. Splines stay editable until baked.",
+            ToolId::Spline(SplineKind::River) => "Click to add river points (upstream first) · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nPoint elevation = water surface. Rivers only carve and are never closed. Water is preview only.",
+            ToolId::Spline(SplineKind::Ridge) => "Click to add ridge points · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nRidges raise the terrain by Height along the curve. Splines stay editable until baked.",
+            ToolId::Spline(SplineKind::Valley) => "Click to add valley points · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nValleys lower the terrain by Depth along the curve. Splines stay editable until baked.",
+            ToolId::Spline(SplineKind::Custom) => "Click to add points · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nRaise, lower or flatten to the profile, chosen in Mode. Splines stay editable until baked.",
             ToolId::Material => "Paint a Roblox material (hard edged). Ctrl: erase override.\nI: sample the material under the cursor.",
             ToolId::Objects => "Click a mesh to select it; drag to move it over the terrain.\nDelete removes it. Meshes never change heights.",
         }

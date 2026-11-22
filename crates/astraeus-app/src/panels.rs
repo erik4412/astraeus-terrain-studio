@@ -3,7 +3,7 @@
 use astraeus_core::document::{BlendMode, MaskCombine};
 use astraeus_core::material::{Material, MaterialRule, RuleMask};
 use astraeus_core::ops::OperationSpec;
-use astraeus_core::spline::{ControlPoint, SplineKind};
+use astraeus_core::spline::SplineKind;
 use astraeus_core::{BrushSettings, Falloff, FlattenTarget, Tool};
 use astraeus_render::ColorMode;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke as UiStroke, pos2, vec2};
@@ -269,15 +269,36 @@ fn draw_icon(p: &egui::Painter, r: egui::Rect, t: ToolId, col: Color32) {
         ToolId::Protect => {
             line(vec![at(0.5, 0.0), at(0.95, 0.2), at(0.85, 0.7), at(0.5, 1.0), at(0.15, 0.7), at(0.05, 0.2), at(0.5, 0.0)]);
         }
-        ToolId::Road => {
+        ToolId::Spline(SplineKind::Road) => {
             line(vec![at(0.0, 1.0), at(0.35, 0.5), at(0.45, 0.0)]);
             line(vec![at(0.55, 1.0), at(0.9, 0.5), at(1.0, 0.0)]);
         }
-        ToolId::River => {
+        ToolId::Spline(SplineKind::Path) => {
+            line(vec![at(0.1, 1.0), at(0.4, 0.6), at(0.3, 0.3), at(0.7, 0.0)]);
+            p.circle_filled(at(0.1, 1.0), 2.0, col);
+            p.circle_filled(at(0.7, 0.0), 2.0, col);
+        }
+        ToolId::Spline(SplineKind::River) => {
             line((0..=20).map(|k| {
                 let y = k as f32 / 20.0;
                 at(0.5 + 0.3 * (y * std::f32::consts::TAU).sin(), y)
             }).collect());
+        }
+        ToolId::Spline(SplineKind::Ridge) => {
+            line(vec![at(0.0, 0.9), at(0.5, 0.1), at(1.0, 0.9)]);
+            line(vec![at(0.5, 0.1), at(0.5, 0.9)]);
+        }
+        ToolId::Spline(SplineKind::Valley) => {
+            line(vec![at(0.0, 0.1), at(0.5, 0.9), at(1.0, 0.1)]);
+            line(vec![at(0.5, 0.9), at(0.5, 0.1)]);
+        }
+        ToolId::Spline(SplineKind::Custom) => {
+            line((0..=20).map(|k| {
+                let x = k as f32 / 20.0;
+                at(x, 0.5 - 0.35 * (x * std::f32::consts::TAU).sin())
+            }).collect());
+            p.circle_filled(at(0.0, 0.5), 2.0, col);
+            p.circle_filled(at(1.0, 0.5), 2.0, col);
         }
         ToolId::Material => {
             for (k, c) in [Color32::from_rgb(106, 127, 63), Color32::from_rgb(102, 108, 111), Color32::from_rgb(195, 199, 218), Color32::from_rgb(143, 126, 95)].iter().enumerate() {
@@ -369,7 +390,7 @@ pub fn right_panel(app: &mut EditorApp, ui: &mut egui::Ui) {
             ToolId::Ramp => ramp_props(app, ui),
             ToolId::Stamp => stamp_props(app, ui),
             ToolId::SelectRect | ToolId::SelectBrush | ToolId::Protect => mask_props(app, ui),
-            ToolId::Road | ToolId::River => spline_props(app, ui),
+            ToolId::Spline(_) => crate::spline_ui::spline_props(app, ui),
             ToolId::Material => material_props(app, ui),
             ToolId::Objects => object_props(app, ui),
         }
@@ -664,171 +685,6 @@ fn mask_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     });
     ui.label(RichText::new("Edit weight = falloff × selection (when active) × (1 - protection). Protected terrain is never changed by sculpting, splines or procedural operations.").small().color(theme::TEXT_DIM));
-}
-
-fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
-    let kind_is_river = app.tool == ToolId::River;
-    ui.checkbox(&mut app.spline_follow_terrain, "Dragged points take the terrain elevation");
-    let ids: Vec<(u64, String, bool)> = app
-        .doc
-        .splines
-        .iter()
-        .filter(|s| matches!(s.kind, SplineKind::River(_)) == kind_is_river)
-        .map(|s| (s.id, s.name.clone(), s.enabled))
-        .collect();
-    ui.horizontal_wrapped(|ui| {
-        for (id, name, _) in &ids {
-            if ui.selectable_label(app.selected_spline == Some(*id), name).clicked() {
-                app.selected_spline = Some(*id);
-                app.selected_point = None;
-            }
-        }
-        if ui.button("+ New").on_hover_text("Deselect, then click the terrain to start a new spline").clicked() {
-            app.selected_spline = None;
-            app.selected_point = None;
-        }
-    });
-    let Some(sid) = app.selected_spline else {
-        ui.label(RichText::new("Click the terrain to start a new spline.").color(theme::TEXT_DIM));
-        return;
-    };
-    let Some(sp) = app.doc.splines.iter().find(|s| s.id == sid).cloned() else { return };
-    let mut edited = sp.clone();
-    ui.horizontal(|ui| {
-        ui.label("Name");
-        ui.text_edit_singleline(&mut edited.name);
-    });
-    ui.checkbox(&mut edited.enabled, "Affects terrain");
-    egui::Grid::new("spline").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| match &mut edited.kind {
-        SplineKind::Road(r) => {
-            ui.label("Width");
-            ui.add(egui::DragValue::new(&mut r.width).range(1.0..=4096.0).speed(0.25).suffix(" studs"));
-            ui.end_row();
-            ui.label("Shoulder");
-            ui.add(egui::DragValue::new(&mut r.shoulder).range(0.0..=4096.0).speed(0.25).suffix(" studs"));
-            ui.end_row();
-            ui.label("Max grade");
-            ui.add(egui::DragValue::new(&mut r.max_grade_pct).range(0.0..=200.0).speed(0.1).suffix(" %"));
-            ui.end_row();
-            ui.label("Min bend radius");
-            ui.add(egui::DragValue::new(&mut r.min_radius).range(0.0..=10_000.0).speed(0.5).suffix(" studs"));
-            ui.end_row();
-        }
-        SplineKind::River(r) => {
-            ui.label("Channel width");
-            ui.add(egui::DragValue::new(&mut r.width).range(1.0..=4096.0).speed(0.25).suffix(" studs"));
-            ui.end_row();
-            ui.label("Depth");
-            ui.add(egui::DragValue::new(&mut r.depth).range(0.0..=1000.0).speed(0.1).suffix(" studs"));
-            ui.end_row();
-            ui.label("Bank");
-            ui.add(egui::DragValue::new(&mut r.bank).range(0.0..=4096.0).speed(0.25).suffix(" studs"));
-            ui.end_row();
-        }
-    });
-    let d = sp.diagnostics();
-    ui.label(format!("Length {:.1} studs · max grade {:.1}%{}", d.length, d.max_grade_pct, if d.min_radius.is_finite() { format!(" · tightest bend {:.0} studs", d.min_radius) } else { String::new() }));
-    let steep = d.issues.iter().filter(|i| i.1 == astraeus_core::spline::IssueKind::SteepGrade).count();
-    let bends = d.issues.iter().filter(|i| i.1 == astraeus_core::spline::IssueKind::TightBend).count();
-    let uphill = d.issues.iter().filter(|i| i.1 == astraeus_core::spline::IssueKind::Uphill).count();
-    if steep > 0 {
-        ui.label(RichText::new(format!("{steep} segment(s) steeper than the max grade (red)")).color(theme::WARN));
-    }
-    if bends > 0 {
-        ui.label(RichText::new(format!("{bends} sample(s) in bends tighter than the minimum radius (orange)")).color(theme::WARN));
-    }
-    if uphill > 0 {
-        ui.label(RichText::new(format!("{uphill} segment(s) flow uphill (red); lower downstream elevations")).color(theme::WARN));
-    }
-    ui.label(RichText::new(if kind_is_river { "Elevation = water surface; flow runs from the first point to the last." } else { "Elevation = road surface (grade profile)." }).small().color(theme::TEXT_DIM));
-    egui::Grid::new("points").num_columns(5).striped(true).spacing([6.0, 3.0]).show(ui, |ui| {
-        ui.label("#");
-        ui.label("X");
-        ui.label("Z");
-        ui.label("Elevation");
-        ui.label("");
-        ui.end_row();
-        let mut remove = None;
-        for (k, p) in edited.points.iter_mut().enumerate() {
-            let sel = app.selected_point == Some(k);
-            if ui.selectable_label(sel, format!("{k}")).clicked() {
-                app.selected_point = Some(k);
-            }
-            ui.add(egui::DragValue::new(&mut p.x).speed(0.5).max_decimals(2));
-            ui.add(egui::DragValue::new(&mut p.z).speed(0.5).max_decimals(2));
-            ui.add(egui::DragValue::new(&mut p.y).speed(0.1).max_decimals(3));
-            if ui.small_button("x").on_hover_text("Delete point").clicked() {
-                remove = Some(k);
-            }
-            ui.end_row();
-        }
-        if let Some(k) = remove {
-            edited.points.remove(k);
-            app.selected_point = None;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Snap elevations to terrain").clicked() {
-            let oy = app.doc.spec.origin[1];
-            for p in &mut edited.points {
-                if let Some(h) = app.comp_height_world(p.x, p.z) {
-                    p.y = h - oy;
-                }
-            }
-        }
-        if kind_is_river && ui.button("Make downhill").on_hover_text("Lower each point to at most the previous elevation").clicked() {
-            for k in 1..edited.points.len() {
-                edited.points[k].y = edited.points[k].y.min(edited.points[k - 1].y);
-            }
-        }
-        if ui.button("Bake into layer").on_hover_text("Write this spline's terrain change into the active layer and remove the spline").clicked() {
-            bake_spline(app, sid);
-            return;
-        }
-        if ui.button("Delete spline").clicked() {
-            app.selected_spline = None;
-            app.selected_point = None;
-            app.edit("Delete spline", |d| d.splines.retain(|s| s.id != sid));
-        }
-    });
-    if edited != sp && edited.validate().is_ok() {
-        app.live(&format!("Edit {}", sp.name), |d| {
-            if let Some(s) = d.splines.iter_mut().find(|s| s.id == sid) {
-                *s = edited;
-            }
-        });
-    }
-    let _ = ControlPoint { x: 0.0, z: 0.0, y: 0.0 };
-}
-
-fn bake_spline(app: &mut EditorApp, sid: u64) {
-    let layer = app.doc.active_layer;
-    if let Err(e) = app.doc.editable_layer(layer) {
-        app.notify(e.to_string(), true);
-        return;
-    }
-    let Some(sp) = app.doc.splines.iter().find(|s| s.id == sid).cloned() else { return };
-    let Some(rect) = sp.bounds(&app.doc.spec) else { return };
-    let with = app.comp.read_rect(rect);
-    let mut without_doc = app.doc.clone();
-    without_doc.splines.retain(|s| s.id != sid);
-    let mut tmp = app.comp.clone();
-    without_doc.evaluate(rect, &mut tmp, &[]);
-    let without = tmp.read_rect(rect);
-    let change: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
-    app.edit(&format!("Bake {}", sp.name), |d| {
-        d.splines.retain(|s| s.id != sid);
-        // Protection is already part of the spline's effect; bake the exact difference.
-        let saved = d.protect.clone();
-        let sel = d.selection_active;
-        d.protect.fill(0.0);
-        d.selection_active = false;
-        let _ = d.apply_height_change(layer, rect, &change);
-        d.protect = saved;
-        d.selection_active = sel;
-    });
-    app.selected_spline = None;
-    app.selected_point = None;
 }
 
 fn material_props(app: &mut EditorApp, ui: &mut egui::Ui) {
@@ -1189,8 +1045,7 @@ fn scene(app: &mut EditorApp, ui: &mut egui::Ui) {
             if ui.checkbox(&mut en, "").on_hover_text("Enable / disable terrain effect").changed() {
                 toggle = Some(s.id);
             }
-            let icon = if matches!(s.kind, SplineKind::River(_)) { "River:" } else { "Road:" };
-            if ui.selectable_label(app.selected_spline == Some(s.id), format!("{icon} {} ({} pts)", s.name, s.points.len())).clicked() {
+            if ui.selectable_label(app.selected_spline == Some(s.id), format!("{}: {} ({} pts)", s.kind.label(), s.name, s.points.len())).clicked() {
                 select_spline = Some(s.id);
             }
         });
@@ -1203,10 +1058,10 @@ fn scene(app: &mut EditorApp, ui: &mut egui::Ui) {
         });
     }
     if let Some(id) = select_spline {
-        let river = app.doc.splines.iter().find(|s| s.id == id).is_some_and(|s| matches!(s.kind, SplineKind::River(_)));
+        let kind = app.doc.splines.iter().find(|s| s.id == id).map_or(SplineKind::Road, |s| s.kind);
         app.selected_spline = Some(id);
         app.selected_point = None;
-        app.request(Command::Tool(if river { ToolId::River } else { ToolId::Road }));
+        app.request(Command::Tool(ToolId::Spline(kind)));
     }
     let mut select_mesh = None;
     let mut vis = None;

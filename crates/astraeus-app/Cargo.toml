@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-astraeus-core = { version = "0.1.0", path = "../astraeus-core" }
-astraeus-project = { version = "0.1.0", path = "../astraeus-project" }
-astraeus-render = { version = "0.1.0", path = "../astraeus-render" }
+astraeus-core = { version = "0.4.0", path = "../astraeus-core" }
+astraeus-project = { version = "0.4.0", path = "../astraeus-project" }
+astraeus-render = { version = "0.4.0", path = "../astraeus-render" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "persistence"] }
 egui-wgpu = "0.37"
 glam = "0.34.3"

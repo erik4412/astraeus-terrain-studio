@@ -168,22 +168,22 @@ fn pick_control_point(app: &EditorApp, at: [f32; 2]) -> Option<(u64, usize)> {
     best.map(|b| (b.0, b.1))
 }
 
-/// Segment of the selected spline nearest the cursor within 8 px: index to insert at.
-fn pick_segment(app: &EditorApp, spline: &Spline, at: [f32; 2]) -> Option<usize> {
+/// Point of the selected spline's curve nearest the cursor within 8 px: (index to insert at, elevation there).
+fn pick_segment(app: &EditorApp, spline: &Spline, at: [f32; 2]) -> Option<(usize, f32)> {
     let p = pos2(app.viewport.left() + at[0], app.viewport.top() + at[1]);
     let oy = app.doc.spec.origin[1];
-    let mut best: Option<(usize, f32)> = None;
-    for k in 0..spline.points.len().saturating_sub(1) {
-        let (a, b) = (spline.points[k], spline.points[k + 1]);
-        let (Some(pa), Some(pb)) = (project(app, Vec3::new(a.x, a.y + oy, a.z)), project(app, Vec3::new(b.x, b.y + oy, b.z))) else { continue };
+    let (pl, seg) = spline.polyline_segments();
+    let mut best: Option<(usize, f32, f32)> = None;
+    for (i, w) in pl.windows(2).enumerate() {
+        let (Some(pa), Some(pb)) = (project(app, Vec3::new(w[0][0], w[0][2] + oy, w[0][1])), project(app, Vec3::new(w[1][0], w[1][2] + oy, w[1][1]))) else { continue };
         let ab = pb - pa;
         let t = ((p - pa).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
         let d = (pa + ab * t).distance(p);
-        if d < 8.0 && best.is_none_or(|bb| d < bb.1) {
-            best = Some((k + 1, d));
+        if d < 8.0 && best.is_none_or(|bb| d < bb.2) {
+            best = Some((seg[i] + 1, w[0][2] + (w[1][2] - w[0][2]) * t, d));
         }
     }
-    best.map(|b| b.0)
+    best.map(|b| (b.0, b.1))
 }
 
 pub fn apply_ramp(app: &mut EditorApp) {
@@ -219,10 +219,6 @@ fn place_stamp(app: &mut EditorApp, at: Vec3, sign: f32) {
         app.after_change(&before);
         app.commit(&format!("Stamp {}", stamp.name));
     }
-}
-
-fn spline_kind(tool: ToolId) -> SplineKind {
-    if tool == ToolId::River { SplineKind::default_river() } else { SplineKind::default_road() }
 }
 
 fn begin(app: &mut EditorApp, at: [f32; 2], shift: bool, ctrl: bool, now: f64) {
@@ -265,58 +261,56 @@ fn begin(app: &mut EditorApp, at: [f32; 2], shift: bool, ctrl: bool, now: f64) {
                 place_stamp(app, p, if ctrl { -1.0 } else { 1.0 });
             }
         }
-        ToolId::Road | ToolId::River => {
+        ToolId::Spline(kind) => {
             if let Some((sid, k)) = pick_control_point(app, at) {
+                if let Some(other) = app.doc.splines.iter().find(|s| s.id == sid).map(|s| s.kind).filter(|o| *o != kind) {
+                    app.tool = ToolId::Spline(other);
+                    app.placing = None;
+                }
                 app.selected_spline = Some(sid);
                 app.selected_point = Some(k);
                 app.op = ActiveOp::DragPoint { spline: sid, index: k, before: Box::new(app.doc.clone()) };
                 return;
             }
             let Some(p) = hit else { return };
-            let kind = spline_kind(app.tool);
-            let sel = app
-                .selected_spline
-                .and_then(|id| app.doc.splines.iter().find(|s| s.id == id))
-                .filter(|s| std::mem::discriminant(&s.kind) == std::mem::discriminant(&kind))
-                .cloned();
-            let cp = ControlPoint { x: p.x, z: p.z, y: p.y - oy };
-            match sel {
-                Some(s) => {
-                    if let Some(idx) = pick_segment(app, &s, at) {
-                        let (a, b) = (s.points[idx - 1], s.points[idx]);
-                        let ins = ControlPoint { y: (a.y + b.y) * 0.5, ..cp };
-                        app.edit("Insert control point", |d| {
-                            if let Some(t) = d.splines.iter_mut().find(|t| t.id == s.id) {
-                                t.points.insert(idx, ins);
-                            }
-                        });
-                        app.selected_point = Some(idx);
-                        app.op = ActiveOp::DragPoint { spline: s.id, index: idx, before: Box::new(app.doc.clone()) };
-                    } else {
-                        // Rivers keep flowing downhill by default: never place a new point above the previous one.
-                        let cp = match (kind, s.points.last()) {
-                            (SplineKind::River(_), Some(last)) => ControlPoint { y: cp.y.min(last.y), ..cp },
-                            _ => cp,
-                        };
-                        app.edit(&format!("Add {} point", kind.label().to_lowercase()), |d| {
-                            if let Some(t) = d.splines.iter_mut().find(|t| t.id == s.id) {
-                                t.points.push(cp);
-                            }
-                        });
-                        app.selected_point = Some(s.points.len());
-                    }
-                }
-                None => {
-                    let mut id = 0;
-                    app.edit(&format!("New {}", kind.label().to_lowercase()), |d| {
-                        id = d.alloc_id();
-                        let n = d.splines.iter().filter(|s| std::mem::discriminant(&s.kind) == std::mem::discriminant(&kind)).count() + 1;
-                        d.splines.push(Spline { id, name: format!("{} {n}", kind.label()), kind, points: vec![cp], enabled: true });
+            let sel = app.selected_spline.and_then(|id| app.doc.splines.iter().find(|s| s.id == id)).filter(|s| s.kind == kind).cloned();
+            let cp = ControlPoint::new(p.x, p.z, p.y - oy);
+            if let Some(s) = sel {
+                if let Some((idx, y)) = pick_segment(app, &s, at) {
+                    let ins = ControlPoint { y, ..cp };
+                    app.edit("Insert control point", |d| {
+                        if let Some(t) = d.splines.iter_mut().find(|t| t.id == s.id) {
+                            t.points.insert(idx, ins);
+                        }
                     });
-                    app.selected_spline = Some(id);
-                    app.selected_point = Some(0);
+                    app.selected_point = Some(idx);
+                    app.op = ActiveOp::DragPoint { spline: s.id, index: idx, before: Box::new(app.doc.clone()) };
+                    return;
+                }
+                if app.placing == Some(s.id) {
+                    // Rivers keep flowing downhill by default: never place a new point above the previous one.
+                    let cp = match (kind, s.points.last()) {
+                        (SplineKind::River, Some(last)) => ControlPoint { y: cp.y.min(last.y), ..cp },
+                        _ => cp,
+                    };
+                    app.edit(&format!("Add {} point", kind.slug()), |d| {
+                        if let Some(t) = d.splines.iter_mut().find(|t| t.id == s.id) {
+                            t.points.push(cp);
+                        }
+                    });
+                    app.selected_point = Some(s.points.len());
+                    return;
                 }
             }
+            let mut id = 0;
+            app.edit(&format!("New {}", kind.slug()), |d| {
+                id = d.alloc_id();
+                let n = d.splines.iter().filter(|s| s.kind == kind).count() + 1;
+                d.splines.push(Spline::new(id, kind, format!("{} {n}", kind.label()), cp));
+            });
+            app.selected_spline = Some(id);
+            app.selected_point = Some(0);
+            app.placing = Some(id);
         }
         ToolId::Objects => match pick_mesh(app, at) {
             Some((id, _)) => {
@@ -533,6 +527,7 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
             alt: i.modifiers.alt,
             focused: i.focused,
             escape: i.key_pressed(egui::Key::Escape),
+            double_click: p.button_double_clicked(egui::PointerButton::Primary),
             pressure: force,
         }
     });
@@ -596,6 +591,10 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
     if pf.escape && app.op.is_none() && !modal {
         app.ramp = RampState { width: app.ramp.width, falloff: app.ramp.falloff, ..Default::default() };
         app.selected_point = None;
+        app.cancel_spline();
+    }
+    if pf.double_click && !modal && app.op.is_none() && app.placing.is_some() {
+        app.finish_spline(true);
     }
     if !app.op.is_none() || app.controller.mode() != Mode::Idle {
         ctx.request_repaint();
@@ -769,30 +768,39 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
     for sp in &app.doc.splines {
         let Some((_, pl)) = app.polylines.iter().find(|(id, _)| *id == sp.id) else { continue };
         let selected = Some(sp.id) == app.selected_spline;
-        let diag = sp.diagnostics();
-        let (base, hw) = match sp.kind {
-            SplineKind::Road(r) => ([0.92, 0.92, 0.95, if selected { 1.0 } else { 0.75 }], r.width * 0.5),
-            SplineKind::River(r) => ([0.40, 0.75, 1.0, if selected { 1.0 } else { 0.75 }], r.width * 0.5),
+        let alpha = if !sp.enabled { 0.35 } else if selected { 1.0 } else { 0.75 };
+        let base = match sp.kind {
+            SplineKind::Road => [0.92, 0.92, 0.95, alpha],
+            SplineKind::Path => [0.88, 0.78, 0.58, alpha],
+            SplineKind::River => [0.40, 0.75, 1.0, alpha],
+            SplineKind::Ridge => [0.90, 0.62, 0.42, alpha],
+            SplineKind::Valley => [0.55, 0.82, 0.45, alpha],
+            SplineKind::Custom => [0.82, 0.58, 0.92, alpha],
         };
+        let issues = app.diags.iter().find(|(id, _)| *id == sp.id).map(|(_, d)| &d.issues);
         for (k, w) in pl.windows(2).enumerate() {
-            let issue = diag.issues.iter().find(|(i, _)| *i == k).map(|i| i.1);
+            let issue = issues.and_then(|v| v.iter().find(|(i, _)| *i == k)).map(|i| i.1);
             let c = match issue {
                 Some(IssueKind::SteepGrade) | Some(IssueKind::Uphill) => [0.95, 0.25, 0.20, 1.0],
                 Some(IssueKind::TightBend) => [1.0, 0.65, 0.15, 1.0],
+                Some(IssueKind::SelfIntersection) => [1.0, 0.20, 0.80, 1.0],
                 None => base,
             };
             let (a, b) = (Vec3::new(w[0][0], w[0][2] + oy, w[0][1]), Vec3::new(w[1][0], w[1][2] + oy, w[1][1]));
             push_line(&mut lines, a, b, c);
             let dir = Vec3::new(w[1][0] - w[0][0], 0.0, w[1][1] - w[0][1]).normalize_or_zero();
-            let side = Vec3::new(-dir.z, 0.0, dir.x) * hw;
+            let side_a = Vec3::new(-dir.z, 0.0, dir.x) * (w[0][3] * 0.5);
+            let side_b = Vec3::new(-dir.z, 0.0, dir.x) * (w[1][3] * 0.5);
             if selected {
                 let e = [c[0], c[1], c[2], 0.45];
-                push_line(&mut lines, Vec3::new(a.x + side.x, surf(a.x + side.x, a.z + side.z), a.z + side.z), Vec3::new(b.x + side.x, surf(b.x + side.x, b.z + side.z), b.z + side.z), e);
-                push_line(&mut lines, Vec3::new(a.x - side.x, surf(a.x - side.x, a.z - side.z), a.z - side.z), Vec3::new(b.x - side.x, surf(b.x - side.x, b.z - side.z), b.z - side.z), e);
+                for sg in [1.0f32, -1.0] {
+                    let (pa, pb) = (a + side_a * sg, b + side_b * sg);
+                    push_line(&mut lines, Vec3::new(pa.x, surf(pa.x, pa.z), pa.z), Vec3::new(pb.x, surf(pb.x, pb.z), pb.z), e);
+                }
             }
-            if let (SplineKind::River(_), true) = (sp.kind, app.view.water && sp.enabled) {
+            if sp.kind == SplineKind::River && app.view.water && sp.enabled {
                 let wc = [0.08, 0.35, 0.55, 0.55];
-                let (a1, a2, b1, b2) = (a + side, a - side, b + side, b - side);
+                let (a1, a2, b1, b2) = (a + side_a, a - side_a, b + side_b, b - side_b);
                 for p in [a1, a2, b1, a2, b2, b1] {
                     tris.push(ColorVertex { pos: p.into(), color: wc });
                 }
@@ -861,7 +869,7 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
 
 fn paint_control_points(app: &EditorApp, painter: &egui::Painter) {
     let oy = app.doc.spec.origin[1];
-    let spline_tool = matches!(app.tool, ToolId::Road | ToolId::River);
+    let spline_tool = matches!(app.tool, ToolId::Spline(_));
     for s in &app.doc.splines {
         let selected = Some(s.id) == app.selected_spline;
         if !spline_tool && !selected {
@@ -871,8 +879,17 @@ fn paint_control_points(app: &EditorApp, painter: &egui::Painter) {
             if let Some(p) = project(app, Vec3::new(c.x, c.y + oy, c.z)) {
                 let active = selected && Some(k) == app.selected_point;
                 let r = if active { 6.0 } else if selected { 5.0 } else { 3.5 };
-                let fill = if active { theme::ACCENT } else if selected { Color32::from_rgb(235, 235, 240) } else { Color32::from_rgb(150, 155, 165) };
+                let outside = app.diags.iter().find(|(id, _)| *id == s.id).is_some_and(|(_, d)| d.outside.contains(&k));
+                let fill = if outside { theme::WARN } else if active { theme::ACCENT } else if selected { Color32::from_rgb(235, 235, 240) } else { Color32::from_rgb(150, 155, 165) };
                 painter.circle(p, r, fill, UiStroke::new(1.0, Color32::from_rgb(20, 20, 24)));
+                if active {
+                    for h in c.handle_in.iter().chain(c.handle_out.iter()) {
+                        if let Some(q) = project(app, Vec3::new(c.x + h[0], c.y + h[1] + oy, c.z + h[2])) {
+                            painter.line_segment([p, q], UiStroke::new(1.0, theme::ACCENT));
+                            painter.circle_filled(q, 3.5, theme::ACCENT);
+                        }
+                    }
+                }
                 if selected && k == 0 {
                     painter.text(p + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &s.name, FontId::proportional(11.0), theme::TEXT);
                 }
@@ -919,13 +936,16 @@ fn paint_hud(app: &EditorApp, painter: &egui::Painter, rect: egui::Rect) {
         ToolId::Protect if app.mask_to_layer => format!("Painting mask of layer: {layer}"),
         ToolId::Protect => "Painting protection mask".into(),
         ToolId::SelectBrush | ToolId::SelectRect => "Editing selection".into(),
-        ToolId::Road | ToolId::River => "Editing splines (modifiers above all layers)".into(),
+        ToolId::Spline(_) => "Editing splines (modifiers above all layers)".into(),
         ToolId::Material => format!("Painting material: {}", app.paint_material.display_name()),
         ToolId::Objects => "Editing supporting meshes".into(),
     };
     painter.text(rect.min + vec2(12.0, 28.0), Align2::LEFT_TOP, target, FontId::proportional(12.0), theme::TEXT_DIM);
     if !app.op.is_none() {
         painter.text(rect.min + vec2(12.0, 46.0), Align2::LEFT_TOP, "Esc cancels", FontId::proportional(12.0), theme::ACCENT);
+    }
+    if app.placing.is_some() {
+        painter.text(rect.center_top() + vec2(0.0, 12.0), Align2::CENTER_TOP, "Click to add points · Enter or double-click finishes · Esc cancels", FontId::proportional(13.0), theme::ACCENT);
     }
     if app.tool == ToolId::Ramp {
         let msg = match (app.ramp.start, app.ramp.end) {

@@ -8,6 +8,9 @@
 
 pub mod camera;
 pub mod pick;
+// [wave2:B] begin
+pub mod vegetation;
+// [wave2:B] end
 
 use std::collections::HashMap;
 
@@ -143,6 +146,9 @@ pub struct ViewportRenderer {
     meshes: HashMap<String, GpuMesh>,
     dyn_buffer: Option<(wgpu::Buffer, u64)>,
     inst_buffer: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
+    // [wave2:B] begin
+    pub vegetation: vegetation::VegetationRenderer,
+    // [wave2:B] end
 }
 
 struct Targets {
@@ -258,6 +264,9 @@ impl ViewportRenderer {
             mapped_at_creation: false,
         });
         let (heights, materials, masks, bind_group, indices, index_count) = Self::terrain_resources(device, &layout, &uniforms, field);
+        // [wave2:B] begin
+        let vegetation = vegetation::VegetationRenderer::new(device, &layout);
+        // [wave2:B] end
         let mut r = Self {
             terrain_pipeline,
             overlay_pipeline,
@@ -278,6 +287,9 @@ impl ViewportRenderer {
             meshes: HashMap::new(),
             dyn_buffer: None,
             inst_buffer: None,
+            // [wave2:B] begin
+            vegetation,
+            // [wave2:B] end
         };
         r.upload_heights(queue, field, field.spec().full_rect());
         r
@@ -517,6 +529,9 @@ impl ViewportRenderer {
             }
             queue.write_buffer(&self.inst_buffer.as_ref().unwrap().0, 0, &data);
         }
+        // [wave2:B] begin
+        self.vegetation.prepare(queue);
+        // [wave2:B] end
         let t = self.targets.as_ref().unwrap();
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
         {
@@ -553,6 +568,9 @@ impl ViewportRenderer {
                     pass.draw(0..gm.count, 0..1);
                 }
             }
+            // [wave2:B] begin
+            self.vegetation.draw(&mut pass, &self.bind_group, &self.indices, self.index_count);
+            // [wave2:B] end
             pass.set_pipeline(&self.overlay_pipeline);
             if v.grid {
                 pass.draw(0..6, 0..1);

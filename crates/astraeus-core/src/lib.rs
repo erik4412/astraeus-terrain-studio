@@ -9,11 +9,15 @@ pub mod heightfield;
 pub mod history;
 pub mod material;
 pub mod noise;
+pub mod objects;
 pub mod ops;
 pub mod spline;
 pub mod stamp;
 pub mod stroke;
 pub mod tiles;
+// [wave2:B] begin vegetation module
+pub mod vegetation;
+// [wave2:B] end
 pub mod water;
 
 pub use brush::{BrushSettings, DabOp, Falloff, FlattenTarget, Tool};

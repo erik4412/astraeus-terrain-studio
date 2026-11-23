@@ -14,6 +14,7 @@ pub mod spline;
 pub mod stamp;
 pub mod stroke;
 pub mod tiles;
+pub mod water;
 
 pub use brush::{BrushSettings, DabOp, Falloff, FlattenTarget, Tool};
 pub use document::{BlendMode, Document, EditError, Layer, LayerSource, MaskCombine, MeshObject};

@@ -1,0 +1,475 @@
+//! Water (schema 1.2 §8): ocean coverage mask, lakes as one index raster,
+//! shoreline material bake and the shared column-surface rule (§8.2).
+//!
+//! Lakes are defined nondestructively by a seed point and a surface elevation:
+//! the lake covers the 4-connected samples below its surface reachable from the
+//! seed (optionally limited to `bounds`). The ocean covers the samples below sea
+//! level reachable from the footprint edge (`coverage = "mask"`), or the whole
+//! footprint (`"footprint"`, 1.1 behaviour).
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::heightfield::{MAX_ABS_COORD, TerrainSpec};
+use crate::material::Material;
+use crate::spline::SampleF32;
+
+/// `water.bodies` values.
+pub const BODY_NONE: u8 = 0;
+pub const BODY_OCEAN: u8 = 255;
+pub const MAX_LAKES: usize = 254;
+pub const MAX_WATERFALLS: usize = 1024;
+/// Water exists in a column only where W > S + DRY_EPS (§8.2).
+pub const DRY_EPS: f64 = 0.001;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LakeKind {
+    #[default]
+    Lake,
+    Pond,
+    Reservoir,
+    Custom,
+}
+
+impl LakeKind {
+    pub const ALL: [LakeKind; 4] = [LakeKind::Lake, LakeKind::Pond, LakeKind::Reservoir, LakeKind::Custom];
+    pub fn slug(self) -> &'static str {
+        match self {
+            LakeKind::Lake => "lake",
+            LakeKind::Pond => "pond",
+            LakeKind::Reservoir => "reservoir",
+            LakeKind::Custom => "custom",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.slug() == s)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OceanCoverage {
+    /// Every column of the footprint (1.1 behaviour).
+    Footprint,
+    /// Only samples below sea level connected to the footprint edge.
+    #[default]
+    Mask,
+}
+
+/// Shoreline material rule (§8.1): dry samples within `width` studs (Chebyshev over samples)
+/// of the body and at most `above` studs above its surface take `material`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Shoreline {
+    pub material: Option<Material>,
+    pub width: f32,
+    pub above: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lake {
+    /// Editor-internal id (selection, history).
+    pub id: u64,
+    pub uuid: String,
+    pub name: String,
+    pub kind: LakeKind,
+    pub enabled: bool,
+    /// World x/z of the flood-fill seed.
+    pub seed: [f32; 2],
+    /// Surface elevation relative to the datum.
+    pub surface: f32,
+    /// Optional inclusive sample rectangle [i0, j0, i1, j1] limiting the fill.
+    #[serde(default)]
+    pub limit: Option<[u32; 4]>,
+    #[serde(default)]
+    pub shoreline: Shoreline,
+    #[serde(default)]
+    pub color: Option<[f32; 3]>,
+    #[serde(default)]
+    pub metadata: Map<String, Value>,
+    /// Assigned at export/bake: 1–254. Not stored.
+    #[serde(skip)]
+    pub index: u8,
+}
+
+impl Lake {
+    pub fn new(id: u64, name: impl Into<String>, seed: [f32; 2], surface: f32) -> Self {
+        Self {
+            id,
+            uuid: crate::spline::new_uuid(),
+            name: name.into(),
+            kind: LakeKind::Lake,
+            enabled: true,
+            seed,
+            surface,
+            limit: None,
+            shoreline: Shoreline { material: Some(Material::Sand), width: 8.0, above: 2.0 },
+            color: None,
+            metadata: Map::new(),
+            index: 0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = |v: f32| v.is_finite() && v.abs() <= MAX_ABS_COORD;
+        if self.uuid.is_empty() || self.uuid.len() > 64 {
+            return Err("lake identity must be 1–64 characters".into());
+        }
+        if !(ok(self.seed[0]) && ok(self.seed[1]) && ok(self.surface)) {
+            return Err("lake seed and surface must be finite and within ±1,000,000".into());
+        }
+        let r = |v: f32| v.is_finite() && (0.0..=64.0).contains(&v);
+        if !r(self.shoreline.width) || !r(self.shoreline.above) {
+            return Err("shoreline width and height above the surface must be 0–64 studs".into());
+        }
+        if self.color.is_some_and(|c| c.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))) {
+            return Err("lake colour components must be 0–1".into());
+        }
+        Ok(())
+    }
+}
+
+/// Global water: ocean level, coverage, waterfalls and the Roblox water appearance live in
+/// [`crate::document::Document`]; this is the ocean part.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ocean {
+    pub surface: f32,
+    pub coverage: OceanCoverage,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waterfall {
+    pub id: u64,
+    pub uuid: String,
+    pub name: String,
+    /// World x/z, y relative to the datum.
+    pub position: [f32; 3],
+    pub top: f32,
+    pub bottom: f32,
+    pub width: f32,
+    #[serde(default)]
+    pub spline: Option<String>,
+    #[serde(default)]
+    pub metadata: Map<String, Value>,
+}
+
+impl Waterfall {
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = |v: f32| v.is_finite() && v.abs() <= MAX_ABS_COORD;
+        if self.uuid.is_empty() || self.uuid.len() > 64 {
+            return Err("waterfall identity must be 1–64 characters".into());
+        }
+        if !self.position.iter().chain([self.top, self.bottom].iter()).all(|v| ok(*v)) || !(self.width.is_finite() && (0.0..=4096.0).contains(&self.width)) {
+            return Err("waterfall position, elevations and width must be finite (width 0–4096)".into());
+        }
+        Ok(())
+    }
+}
+
+fn idx(spec: &TerrainSpec, i: u32, j: u32) -> usize {
+    (j * spec.columns + i) as usize
+}
+
+/// Nearest-sample index (§2.1): `i = clamp(floor((x − ox)/spacing), 0, cols − 1)`.
+pub fn nearest_sample(spec: &TerrainSpec, x: f64, z: f64) -> (u32, u32) {
+    let s = spec.spacing as f64;
+    let i = ((x - spec.origin[0] as f64) / s).floor().clamp(0.0, spec.columns as f64 - 1.0) as u32;
+    let j = ((z - spec.origin[2] as f64) / s).floor().clamp(0.0, spec.rows as f64 - 1.0) as u32;
+    (i, j)
+}
+
+/// 4-neighbour flood fill over samples with `h < surface` from `starts`, writing `value` into
+/// `bodies` where it is still `BODY_NONE` or `overwrite` is set. Returns the filled bounds.
+fn flood(spec: &TerrainSpec, heights: &[f32], bodies: &mut [u8], starts: &[(u32, u32)], surface: f32, value: u8, limit: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    let (c, r) = (spec.columns, spec.rows);
+    let [li0, lj0, li1, lj1] = limit.unwrap_or([0, 0, c - 1, r - 1]);
+    let inside = |i: u32, j: u32| i >= li0 && i <= li1 && j >= lj0 && j <= lj1;
+    let mut seen = vec![false; heights.len()];
+    let mut stack: Vec<(u32, u32)> = Vec::new();
+    for &(i, j) in starts {
+        let k = idx(spec, i, j);
+        if inside(i, j) && heights[k] < surface && !seen[k] {
+            seen[k] = true;
+            stack.push((i, j));
+        }
+    }
+    let mut b: Option<[u32; 4]> = None;
+    while let Some((i, j)) = stack.pop() {
+        bodies[idx(spec, i, j)] = value;
+        let e = b.get_or_insert([i, j, i, j]);
+        *e = [e[0].min(i), e[1].min(j), e[2].max(i), e[3].max(j)];
+        let mut push = |ni: u32, nj: u32| {
+            let k = idx(spec, ni, nj);
+            if inside(ni, nj) && !seen[k] && heights[k] < surface {
+                seen[k] = true;
+                stack.push((ni, nj));
+            }
+        };
+        if i > 0 {
+            push(i - 1, j);
+        }
+        if i + 1 < c {
+            push(i + 1, j);
+        }
+        if j > 0 {
+            push(i, j - 1);
+        }
+        if j + 1 < r {
+            push(i, j + 1);
+        }
+    }
+    b
+}
+
+/// Builds the `water.bodies` raster (§8.1): ocean (mask coverage) first, then lakes in order
+/// (the later lake wins). Assigns `index` 1..=254 to the enabled lakes in order and returns the
+/// filled bounds per lake (None when a lake covers no sample, e.g. its seed is above the surface).
+pub fn bodies_raster(spec: &TerrainSpec, heights: &[f32], ocean: Option<Ocean>, lakes: &mut [Lake]) -> (Vec<u8>, Vec<Option<[u32; 4]>>) {
+    let mut bodies = vec![BODY_NONE; heights.len()];
+    if let Some(o) = ocean.filter(|o| o.coverage == OceanCoverage::Mask) {
+        let (c, r) = (spec.columns, spec.rows);
+        let mut edge = Vec::with_capacity(2 * (c + r) as usize);
+        for i in 0..c {
+            edge.push((i, 0));
+            edge.push((i, r - 1));
+        }
+        for j in 0..r {
+            edge.push((0, j));
+            edge.push((c - 1, j));
+        }
+        flood(spec, heights, &mut bodies, &edge, o.surface, BODY_OCEAN, None);
+    }
+    let mut bounds = Vec::with_capacity(lakes.len());
+    let mut next = 1u8;
+    for l in lakes.iter_mut() {
+        l.index = 0;
+        if !l.enabled || next as usize > MAX_LAKES {
+            bounds.push(None);
+            continue;
+        }
+        l.index = next;
+        next += 1;
+        let seed = nearest_sample(spec, l.seed[0] as f64, l.seed[1] as f64);
+        bounds.push(flood(spec, heights, &mut bodies, &[seed], l.surface, l.index, l.limit));
+    }
+    (bodies, bounds)
+}
+
+/// Shoreline bake (§8.1): dry samples within each lake's `shoreline.width` studs (Chebyshev over
+/// samples) of that lake and at most `shoreline.above` studs above its surface take the shoreline
+/// material. Later lakes win. Returns the number of samples changed.
+pub fn bake_shorelines(spec: &TerrainSpec, heights: &[f32], bodies: &[u8], lakes: &[Lake], materials: &mut [u8]) -> usize {
+    let (c, r) = (spec.columns as i64, spec.rows as i64);
+    let mut changed = 0;
+    for l in lakes.iter().filter(|l| l.index > 0) {
+        let Some(m) = l.shoreline.material else { continue };
+        let rad = (l.shoreline.width / spec.spacing).ceil() as i64;
+        if rad <= 0 {
+            continue;
+        }
+        for j in 0..r {
+            for i in 0..c {
+                let k = (j * c + i) as usize;
+                if bodies[k] != BODY_NONE {
+                    continue;
+                }
+                let above = heights[k] - l.surface;
+                if !(0.0..=l.shoreline.above).contains(&above) {
+                    continue;
+                }
+                let near = (j - rad).max(0)..=(j + rad).min(r - 1);
+                let hit = near.into_iter().any(|nj| ((i - rad).max(0)..=(i + rad).min(c - 1)).any(|ni| bodies[(nj * c + ni) as usize] == l.index));
+                if hit && materials[k] != m.index() {
+                    materials[k] = m.index();
+                    changed += 1;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Nearest point on an f32 polyline (§5.5): (distance, y, half-width), first strictly smaller wins.
+pub fn nearest_on_polyline(pl: &[SampleF32], x: f64, z: f64) -> Option<(f64, f64, f64)> {
+    let mut best: Option<(f64, f64, f64)> = None;
+    if pl.len() == 1 {
+        let p = pl[0];
+        let d = ((x - p.x as f64) * (x - p.x as f64) + (z - p.z as f64) * (z - p.z as f64)).sqrt();
+        return Some((d, p.y as f64, p.w as f64 * 0.5));
+    }
+    for s in pl.windows(2) {
+        let (a, b) = (s[0], s[1]);
+        let (ax, az, bx, bz) = (a.x as f64, a.z as f64, b.x as f64, b.z as f64);
+        let (ex, ez) = (bx - ax, bz - az);
+        let l2 = ex * ex + ez * ez;
+        let t = if l2 > 0.0 { (((x - ax) * ex + (z - az) * ez) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let (px, pz) = (x - (ax + ex * t), z - (az + ez * t));
+        let d = (px * px + pz * pz).sqrt();
+        if best.is_none_or(|bst| d < bst.0) {
+            let y = a.y as f64 + (b.y as f64 - a.y as f64) * t;
+            let w = a.w as f64 + (b.w as f64 - a.w as f64) * t;
+            best = Some((d, y, w * 0.5));
+        }
+    }
+    best
+}
+
+/// Column water surface W (§8.2), relative to `origin.y`, at package coordinates (x, z).
+/// `ocean` = (surface_elevation, coverage is "mask"); `rivers` = filling river/stream f32 polylines
+/// already filtered by the caller (enabled, `fill_water != false`). Does not apply the dry test.
+pub fn column_surface_pl(spec: &TerrainSpec, bodies: Option<&[u8]>, ocean: Option<(f32, bool)>, lakes: &[Lake], rivers: &[&[SampleF32]], x: f64, z: f64) -> Option<f64> {
+    let mut w: Option<f64> = None;
+    let mut cand = |v: f64| w = Some(w.map_or(v, |c: f64| c.max(v)));
+    let body = bodies.map(|b| {
+        let (i, j) = nearest_sample(spec, x, z);
+        b[idx(spec, i, j)]
+    });
+    if let Some((s, mask)) = ocean
+        && (!mask || body == Some(BODY_OCEAN))
+    {
+        cand(s as f64);
+    }
+    if let Some(v) = body.filter(|v| *v != BODY_NONE && *v != BODY_OCEAN)
+        && let Some(l) = lakes.iter().find(|l| l.index == v)
+    {
+        cand(l.surface as f64);
+    }
+    for pl in rivers {
+        if let Some((d, y, hw)) = nearest_on_polyline(pl, x, z)
+            && d <= hw
+        {
+            cand(y);
+        }
+    }
+    w
+}
+
+/// [`column_surface_pl`] taking river splines (computes their f32 polylines; prefer the `_pl`
+/// form in loops). Splines are used as given: the caller passes only enabled filling rivers/streams.
+pub fn column_surface(spec: &TerrainSpec, bodies: Option<&[u8]>, ocean: Option<(f32, bool)>, lakes: &[Lake], rivers: &[&crate::spline::Spline], x: f64, z: f64) -> Option<f64> {
+    let pls: Vec<Vec<SampleF32>> = rivers.iter().map(|s| s.polyline_f32()).collect();
+    let refs: Vec<&[SampleF32]> = pls.iter().map(|p| p.as_slice()).collect();
+    column_surface_pl(spec, bodies, ocean, lakes, &refs, x, z)
+}
+
+/// Whether a column with terrain surface `s` (relative) and water surface `w` holds water (§8.2).
+pub fn is_wet(s: f64, w: Option<f64>) -> bool {
+    w.is_some_and(|w| w > s + DRY_EPS)
+}
+
+/// §8.2 voxel occupancies for a voxel with bottom `vy`, terrain surface `s`, water surface `w`
+/// (all the same datum): (solid, liquid).
+pub fn voxel_occupancy(s: f64, w: f64, vy: f64) -> (f64, f64) {
+    let mut solid = ((s - vy) / 4.0).clamp(0.0, 1.0);
+    if solid < 0.002 {
+        solid = 0.0;
+    }
+    let liquid = if solid >= 1.0 { 0.0 } else { ((w - vy) / 4.0).clamp(0.0, 1.0) };
+    (solid, liquid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spline::{ControlPoint, Spline, SplineKind};
+
+    fn spec() -> TerrainSpec {
+        TerrainSpec::from_footprint(64.0, 48.0, 4.0).unwrap() // 16 × 12
+    }
+
+    /// Bowl: edge high (20) except a low channel to the min-X edge on row 0; a pit in the middle.
+    fn terrain(s: &TerrainSpec) -> Vec<f32> {
+        let mut h = vec![20.0f32; s.sample_count()];
+        for j in 0..s.rows {
+            for i in 0..s.columns {
+                let k = (j * s.columns + i) as usize;
+                if (5..=9).contains(&i) && (4..=7).contains(&j) {
+                    h[k] = 2.0; // inland pit
+                }
+                if j <= 1 && i <= 3 {
+                    h[k] = 0.0; // coastal strip
+                }
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn ocean_mask_floods_from_the_edge_and_leaves_inland_pits_dry() {
+        let s = spec();
+        let h = terrain(&s);
+        let (b, _) = bodies_raster(&s, &h, Some(Ocean { surface: 5.0, coverage: OceanCoverage::Mask }), &mut []);
+        assert_eq!(b[0], BODY_OCEAN);
+        assert_eq!(b[(6 * s.columns + 7) as usize], BODY_NONE, "inland pit stays dry");
+        assert_eq!(b.iter().filter(|v| **v == BODY_OCEAN).count(), 8);
+        let (b, _) = bodies_raster(&s, &h, Some(Ocean { surface: 5.0, coverage: OceanCoverage::Footprint }), &mut []);
+        assert!(b.iter().all(|v| *v == BODY_NONE), "footprint coverage writes no raster values");
+    }
+
+    #[test]
+    fn lakes_fill_from_seed_later_wins_and_get_indices() {
+        let s = spec();
+        let h = terrain(&s);
+        let (x, z) = s.sample_xz(7, 6);
+        let (xb, zb) = s.sample_xz(5, 6);
+        let mut lakes = vec![Lake::new(1, "A", [x, z], 6.0), Lake::new(2, "B", [xb, zb], 4.0), Lake::new(3, "Dry", [x, z], 1.0)];
+        lakes[1].limit = Some([5, 4, 6, 7]);
+        let (b, bounds) = bodies_raster(&s, &h, None, &mut lakes);
+        assert_eq!(lakes.iter().map(|l| l.index).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(bounds[0], Some([5, 4, 9, 7]));
+        assert_eq!(bounds[1], Some([5, 4, 6, 7]), "fill stays inside the limit");
+        assert_eq!(bounds[2], None, "seed above the surface covers nothing");
+        assert_eq!(b[(6 * s.columns + 5) as usize], 2, "later lake wins");
+        assert_eq!(b[(6 * s.columns + 8) as usize], 1);
+        assert_eq!(column_surface_pl(&s, Some(&b), None, &lakes, &[], x as f64 + 4.0, z as f64), Some(6.0));
+    }
+
+    #[test]
+    fn column_surface_takes_the_maximum_and_respects_coverage() {
+        let s = spec();
+        let h = terrain(&s);
+        let (x, z) = s.sample_xz(7, 6);
+        let mut lakes = vec![Lake::new(1, "A", [x, z], 6.0)];
+        let (b, _) = bodies_raster(&s, &h, Some(Ocean { surface: 5.0, coverage: OceanCoverage::Mask }), &mut lakes);
+        let (x0, z0) = s.sample_xz(0, 0);
+        assert_eq!(column_surface_pl(&s, Some(&b), Some((5.0, true)), &lakes, &[], x0 as f64, z0 as f64), Some(5.0));
+        assert_eq!(column_surface_pl(&s, Some(&b), Some((5.0, true)), &lakes, &[], x as f64, z as f64), Some(6.0));
+        let (xd, zd) = s.sample_xz(12, 10);
+        assert_eq!(column_surface_pl(&s, Some(&b), Some((5.0, true)), &lakes, &[], xd as f64, zd as f64), None);
+        assert_eq!(column_surface_pl(&s, Some(&b), Some((5.0, false)), &lakes, &[], xd as f64, zd as f64), Some(5.0), "footprint coverage");
+        // A river channel through (12, *) at y = 9 beats the ocean.
+        let (rx, _) = s.sample_xz(12, 0);
+        let mut river = Spline::new(9, SplineKind::River, "R", ControlPoint::new(rx, s.origin[2], 9.0));
+        river.points.push(ControlPoint::new(rx, s.origin[2] + 48.0, 9.0));
+        river.width = 6.0;
+        assert_eq!(column_surface(&s, Some(&b), Some((5.0, false)), &lakes, &[&river], xd as f64, zd as f64), Some(9.0));
+        assert_eq!(column_surface(&s, Some(&b), Some((5.0, false)), &lakes, &[&river], xd as f64 + 3.1, zd as f64), Some(5.0), "d > hw");
+        assert!(is_wet(4.998, Some(5.0)) && !is_wet(4.9995, Some(5.0)) && !is_wet(0.0, None));
+    }
+
+    #[test]
+    fn voxel_rule_matches_the_contract() {
+        assert_eq!(voxel_occupancy(10.0, 12.0, 4.0), (1.0, 0.0), "full solid has no liquid");
+        assert_eq!(voxel_occupancy(10.0, 12.0, 8.0), (0.5, 1.0));
+        assert_eq!(voxel_occupancy(10.0, 12.0, 12.0), (0.0, 0.0));
+        assert_eq!(voxel_occupancy(8.004, 12.0, 8.0), (0.0, 1.0), "solid below 0.002 is cleared");
+        assert_eq!(voxel_occupancy(0.0, 2.0, 0.0), (0.0, 0.5));
+    }
+
+    #[test]
+    fn shoreline_bake_marks_dry_samples_near_the_lake() {
+        let s = spec();
+        let mut h = terrain(&s);
+        h[(6 * s.columns + 10) as usize] = 7.0; // just above surface 6, next to the pit
+        h[(6 * s.columns + 11) as usize] = 7.0; // 2 samples away
+        let (x, z) = s.sample_xz(7, 6);
+        let mut lakes = vec![Lake::new(1, "A", [x, z], 6.0)];
+        lakes[0].shoreline = Shoreline { material: Some(Material::Sand), width: 4.0, above: 2.0 };
+        let (b, _) = bodies_raster(&s, &h, None, &mut lakes);
+        let mut m = vec![Material::Grass.index(); h.len()];
+        let n = bake_shorelines(&s, &h, &b, &lakes, &mut m);
+        assert_eq!(n, 1, "only the adjacent low sample (others are 14 above)");
+        assert_eq!(m[(6 * s.columns + 10) as usize], Material::Sand.index());
+        assert_eq!(m[(6 * s.columns + 11) as usize], Material::Grass.index(), "outside 1-sample radius");
+    }
+}

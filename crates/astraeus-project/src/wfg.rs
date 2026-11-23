@@ -31,7 +31,7 @@ use std::path::Path;
 use astraeus_core::document::Document;
 use astraeus_core::material::Material;
 use astraeus_core::spline::{ControlPoint, MAX_SPLINE_POINTS, MAX_SPLINES, Spline, SplineKind, SplineMode, SplineProfile};
-use astraeus_core::{Heightfield, Rect};
+use astraeus_core::{Heightfield, Rect, TerrainSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -254,7 +254,34 @@ pub struct PackagePlan {
     pub materials: Vec<u8>,
     /// `terrain.height_base`: the composite before spline modifiers. Present whenever the document has a spline.
     pub height_base: Option<Vec<u8>>,
+    /// Further payloads (`water.bodies`, `mask.*`), laid out after `terrain.height_base`, in order.
+    pub extra: Vec<ExtraPayload>,
     pub estimated_bytes: u64,
+}
+
+/// A payload contributed by a component exporter (water, vegetation). `extra` is the manifest
+/// entry's `extra` object. The writer assigns offset, length and CRC.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraPayload {
+    pub id: String,
+    pub kind: String,
+    pub encoding: String,
+    pub dims: [u32; 2],
+    pub bytes: Vec<u8>,
+    pub extra: Value,
+}
+
+/// What component exporters see of the export: the terrain as written (heights relative to the
+/// datum, resolved materials after the shoreline bake), the `water.bodies` raster when one is
+/// written, the splines in package order, and the project identity and the revision being written.
+pub struct ExportCtx<'a> {
+    pub spec: TerrainSpec,
+    pub heights: &'a [f32],
+    pub materials: &'a [u8],
+    pub bodies: Option<&'a [u8]>,
+    pub splines: &'a [Spline],
+    pub project_id: &'a str,
+    pub revision: u64,
 }
 
 fn handle(h: Option<[f32; 3]>) -> Value {
@@ -494,6 +521,13 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         }
         .seal());
     }
+    #[allow(unused_mut)] // filled by component exporters below
+    let mut extra: Vec<ExtraPayload> = Vec::new();
+    {
+        let ctx = ExportCtx { spec: s, heights: composite.heights(), materials: &mats, bodies: None, splines: &doc.splines, project_id: &doc.project_id, revision: doc.export_revision + 1 };
+        // Component exporters that add payloads hook in here (agent B: vegetation, see docs/wave2-module-boundaries.md).
+        let _ = &ctx;
+    }
     for c in &comps {
         let line = format!("{} ({})", c.name, c.type_);
         match c.status {
@@ -557,6 +591,21 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
             extra: json!({}),
         });
     }
+    let mut offset = (heights.len() + mats.len() + height_base.as_ref().map_or(0, Vec::len)) as u64;
+    for e in &extra {
+        payloads.push(PayloadEntry {
+            id: e.id.clone(),
+            kind: e.kind.clone(),
+            encoding: e.encoding.clone(),
+            dims: e.dims,
+            offset,
+            length: e.bytes.len() as u64,
+            crc32: crc32fast::hash(&e.bytes),
+            required: false,
+            extra: e.extra.clone(),
+        });
+        offset += e.bytes.len() as u64;
+    }
     let manifest = Manifest {
         format: "worldforger-world-package".into(),
         schema: [SCHEMA_MAJOR, SCHEMA_MINOR],
@@ -582,8 +631,8 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         report: summary,
     };
     let json_len = serde_json::to_vec(&manifest).map(|v| v.len()).unwrap_or(0) as u64;
-    let estimated_bytes = HEADER_SIZE as u64 + json_len + heights.len() as u64 + mats.len() as u64 + height_base.as_ref().map_or(0, |b| b.len() as u64);
-    PackagePlan { manifest, heights, materials: mats, height_base, estimated_bytes }
+    let estimated_bytes = HEADER_SIZE as u64 + json_len + offset;
+    PackagePlan { manifest, heights, materials: mats, height_base, extra, estimated_bytes }
 }
 
 pub fn encode(p: &PackagePlan) -> Vec<u8> {
@@ -600,6 +649,9 @@ pub fn encode(p: &PackagePlan) -> Vec<u8> {
     out.extend_from_slice(&p.materials);
     if let Some(b) = &p.height_base {
         out.extend_from_slice(b);
+    }
+    for e in &p.extra {
+        out.extend_from_slice(&e.bytes);
     }
     out
 }

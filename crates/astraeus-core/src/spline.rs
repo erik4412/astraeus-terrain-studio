@@ -35,6 +35,19 @@ const SELF_INTERSECT_MAX_SEGMENTS: usize = 4000;
 /// One polyline sample: x, z, y (relative to the datum), width.
 pub type Sample = [f32; 4];
 
+/// One f32 polyline sample (§5.4): position, profile elevation, width, depth and height, each
+/// rounded to f32 from the f64 evaluation. Consumers that must match WorldForger bit for bit
+/// (water columns, vegetation) use this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleF32 {
+    pub x: f32,
+    pub z: f32,
+    pub y: f32,
+    pub w: f32,
+    pub depth: f32,
+    pub height: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlPoint {
     pub x: f32,
@@ -417,6 +430,11 @@ impl Spline {
     /// Sampled centreline (x, z, y, width). See the module docs for the exact rules.
     pub fn polyline(&self) -> Vec<Sample> {
         self.polyline_segments().0
+    }
+
+    /// The §5.4 f32 polyline: same sampling as [`Spline::polyline`], with depth and height.
+    pub fn polyline_f32(&self) -> Vec<SampleF32> {
+        self.polyline().into_iter().map(|q| SampleF32 { x: q[0], z: q[1], y: q[2], w: q[3], depth: self.depth, height: self.height }).collect()
     }
 
     /// The polyline plus, for each polyline segment, the control segment (index of its first point) it lies on.

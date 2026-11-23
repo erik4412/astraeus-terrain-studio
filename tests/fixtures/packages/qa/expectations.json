@@ -1,0 +1,1168 @@
+{
+ "generator": "tools/qa_make_packages.py",
+ "contract": "docs/wfgworld-schema.md: qa-e2e-r1/r2 and qa-neg-* are schema 1.1; qa-e2e-v12 and qa-v12-neg-* are schema 1.2",
+ "fixtures": {
+  "qa-e2e-r1": {
+   "expect": "accept",
+   "schema": "1.1",
+   "project_id": "9a5e0c1d2b3f4a5b8c7d6e5f4a3b2c1d",
+   "revision": 1,
+   "world_bounds": {
+    "x": [
+     -200.0,
+     312.0
+    ],
+    "z": [
+     -100.0,
+     284.0
+    ],
+    "y_terrain": [
+     31.145,
+     162.306
+    ],
+    "water_world_y": 50.0
+   },
+   "voxel_region": {
+    "note": "X/Z exact (origin and spacing are multiples of 4, so no sub-voxel shift). Y must contain y_terrain and water_world_y; exact Y padding is implementation-defined.",
+    "min_xz": [
+     -200.0,
+     -100.0
+    ],
+    "max_xz": [
+     312.0,
+     284.0
+    ],
+    "min_y_at_most": 28,
+    "max_y_at_least": 164,
+    "voxel_columns": [
+     128,
+     96
+    ]
+   },
+   "check_points": {
+    "corner_minx_minz": {
+     "sample": [
+      0,
+      0
+     ],
+     "world_x": -198.0,
+     "world_z": -98.0,
+     "height_base_rel": 11.145,
+     "height_rel": 11.145,
+     "world_y_baked": 31.145,
+     "world_y_editable": 31.145,
+     "material": "Sand",
+     "water_above": true
+    },
+    "corner_maxx_minz": {
+     "sample": [
+      127,
+      0
+     ],
+     "world_x": 310.0,
+     "world_z": -98.0,
+     "height_base_rel": 20.7,
+     "height_rel": 20.7,
+     "world_y_baked": 40.7,
+     "world_y_editable": 40.7,
+     "material": "Sand",
+     "water_above": true
+    },
+    "corner_minx_maxz": {
+     "sample": [
+      0,
+      95
+     ],
+     "world_x": -198.0,
+     "world_z": 282.0,
+     "height_base_rel": 105.54,
+     "height_rel": 105.54,
+     "world_y_baked": 125.54,
+     "world_y_editable": 125.54,
+     "material": "Ground",
+     "water_above": false
+    },
+    "corner_maxx_maxz": {
+     "sample": [
+      127,
+      95
+     ],
+     "world_x": 310.0,
+     "world_z": 282.0,
+     "height_base_rel": 115.7,
+     "height_rel": 115.7,
+     "world_y_baked": 135.7,
+     "world_y_editable": 135.7,
+     "material": "Rock",
+     "water_above": false
+    },
+    "peak": {
+     "sample": [
+      12,
+      12
+     ],
+     "world_x": -150.0,
+     "world_z": -50.0,
+     "height_base_rel": 142.306,
+     "height_rel": 142.306,
+     "world_y_baked": 162.306,
+     "world_y_editable": 162.306,
+     "material": "Snow",
+     "water_above": false
+    },
+    "lowland_under_water": {
+     "sample": [
+      112,
+      5
+     ],
+     "world_x": 250.0,
+     "world_z": -78.0,
+     "height_base_rel": 24.5,
+     "height_rel": 24.5,
+     "world_y_baked": 44.5,
+     "world_y_editable": 44.5,
+     "material": "Sand",
+     "water_above": true
+    },
+    "road_mid": {
+     "sample": [
+      67,
+      66
+     ],
+     "world_x": 70.0,
+     "world_z": 166.0,
+     "height_base_rel": 81.9,
+     "height_rel": 81.3463,
+     "world_y_baked": 101.3463,
+     "world_y_editable": 101.9,
+     "material": "Asphalt",
+     "water_above": false
+    },
+    "path_mid": {
+     "sample": [
+      87,
+      37
+     ],
+     "world_x": 150.0,
+     "world_z": 50.0,
+     "height_base_rel": 54.5,
+     "height_rel": 54.5,
+     "world_y_baked": 74.5,
+     "world_y_editable": 74.5,
+     "material": "Cobblestone",
+     "water_above": false
+    },
+    "river_mid": {
+     "sample": [
+      52,
+      47
+     ],
+     "world_x": 10.0,
+     "world_z": 90.0,
+     "height_base_rel": 61.7,
+     "height_rel": 54.7,
+     "world_y_baked": 74.7,
+     "world_y_editable": 81.7,
+     "material": "Mud",
+     "water_above": false
+    },
+    "ridge_mid": {
+     "sample": [
+      35,
+      85
+     ],
+     "world_x": -58.0,
+     "world_z": 242.0,
+     "height_base_rel": 98.34,
+     "height_rel": 113.34,
+     "world_y_baked": 133.34,
+     "world_y_editable": 118.34,
+     "material": "Ground",
+     "water_above": false
+    },
+    "valley_mid": {
+     "sample": [
+      115,
+      57
+     ],
+     "world_x": 262.0,
+     "world_z": 130.0,
+     "height_base_rel": 76.74,
+     "height_rel": 68.74,
+     "world_y_baked": 88.74,
+     "world_y_editable": 96.74,
+     "material": "Rock",
+     "water_above": false
+    }
+   },
+   "splines": {
+    "road": {
+     "uuid": "11111111-1111-4111-8111-111111111111",
+     "component_id": "spline:11111111-1111-4111-8111-111111111111",
+     "points": 4
+    },
+    "path": {
+     "uuid": "22222222-2222-4222-8222-222222222222",
+     "component_id": "spline:22222222-2222-4222-8222-222222222222",
+     "points": 3
+    },
+    "river": {
+     "uuid": "33333333-3333-4333-8333-333333333333",
+     "component_id": "spline:33333333-3333-4333-8333-333333333333",
+     "points": 5
+    },
+    "ridge": {
+     "uuid": "44444444-4444-4444-8444-444444444444",
+     "component_id": "spline:44444444-4444-4444-8444-444444444444",
+     "points": 3
+    },
+    "valley": {
+     "uuid": "55555555-5555-4555-8555-555555555555",
+     "component_id": "spline:55555555-5555-4555-8555-555555555555",
+     "points": 3
+    }
+   },
+   "fingerprints": {
+    "water:level": "3a5ebb04",
+    "spline:11111111-1111-4111-8111-111111111111": "3cbbc5bd",
+    "spline:22222222-2222-4222-8222-222222222222": "b902ac25",
+    "spline:33333333-3333-4333-8333-333333333333": "07a85318",
+    "spline:44444444-4444-4444-8444-444444444444": "747eccc5",
+    "spline:55555555-5555-4555-8555-555555555555": "3b008c1a",
+    "mesh:qa-marker": "6efc26b3"
+   },
+   "object": {
+    "id": "mesh:qa-marker",
+    "world_position": [
+     100.0,
+     86.0,
+     100.0
+    ],
+    "rotation_deg_yxz": [
+     0,
+     30,
+     0
+    ],
+    "scale": [
+     2,
+     1,
+     1
+    ],
+    "note": "asset id is a placeholder: CreateMeshPartAsync is expected to fail, giving a placeholder Part. Rotation must be 30 deg about Y (field name rotation_deg)."
+   },
+   "tolerances": {
+    "height_from_package_payload": 0.0001,
+    "terrain_surface_raycast_studs": 1.0,
+    "note": "voxel surfaces are quantized by occupancy; compare raycast hits to world_y_* within 1 stud on gentle slopes"
+   },
+   "file": "qa-e2e-r1.wfgworld"
+  },
+  "qa-e2e-r2": {
+   "expect": "accept",
+   "schema": "1.1",
+   "project_id": "9a5e0c1d2b3f4a5b8c7d6e5f4a3b2c1d",
+   "revision": 2,
+   "world_bounds": {
+    "x": [
+     -200.0,
+     312.0
+    ],
+    "z": [
+     -100.0,
+     284.0
+    ],
+    "y_terrain": [
+     31.145,
+     162.306
+    ],
+    "water_world_y": 50.0
+   },
+   "voxel_region": {
+    "note": "X/Z exact (origin and spacing are multiples of 4, so no sub-voxel shift). Y must contain y_terrain and water_world_y; exact Y padding is implementation-defined.",
+    "min_xz": [
+     -200.0,
+     -100.0
+    ],
+    "max_xz": [
+     312.0,
+     284.0
+    ],
+    "min_y_at_most": 28,
+    "max_y_at_least": 164,
+    "voxel_columns": [
+     128,
+     96
+    ]
+   },
+   "check_points": {
+    "corner_minx_minz": {
+     "sample": [
+      0,
+      0
+     ],
+     "world_x": -198.0,
+     "world_z": -98.0,
+     "height_base_rel": 11.145,
+     "height_rel": 11.145,
+     "world_y_baked": 31.145,
+     "world_y_editable": 31.145,
+     "material": "Sand",
+     "water_above": true
+    },
+    "corner_maxx_minz": {
+     "sample": [
+      127,
+      0
+     ],
+     "world_x": 310.0,
+     "world_z": -98.0,
+     "height_base_rel": 20.7,
+     "height_rel": 20.7,
+     "world_y_baked": 40.7,
+     "world_y_editable": 40.7,
+     "material": "Sand",
+     "water_above": true
+    },
+    "corner_minx_maxz": {
+     "sample": [
+      0,
+      95
+     ],
+     "world_x": -198.0,
+     "world_z": 282.0,
+     "height_base_rel": 105.54,
+     "height_rel": 105.54,
+     "world_y_baked": 125.54,
+     "world_y_editable": 125.54,
+     "material": "Ground",
+     "water_above": false
+    },
+    "corner_maxx_maxz": {
+     "sample": [
+      127,
+      95
+     ],
+     "world_x": 310.0,
+     "world_z": 282.0,
+     "height_base_rel": 115.7,
+     "height_rel": 115.7,
+     "world_y_baked": 135.7,
+     "world_y_editable": 135.7,
+     "material": "Rock",
+     "water_above": false
+    },
+    "peak": {
+     "sample": [
+      12,
+      12
+     ],
+     "world_x": -150.0,
+     "world_z": -50.0,
+     "height_base_rel": 142.306,
+     "height_rel": 142.306,
+     "world_y_baked": 162.306,
+     "world_y_editable": 162.306,
+     "material": "Snow",
+     "water_above": false
+    },
+    "lowland_under_water": {
+     "sample": [
+      112,
+      5
+     ],
+     "world_x": 250.0,
+     "world_z": -78.0,
+     "height_base_rel": 24.5,
+     "height_rel": 24.5,
+     "world_y_baked": 44.5,
+     "world_y_editable": 44.5,
+     "material": "Sand",
+     "water_above": true
+    },
+    "road_mid": {
+     "sample": [
+      66,
+      63
+     ],
+     "world_x": 66.0,
+     "world_z": 154.0,
+     "height_base_rel": 78.82,
+     "height_rel": 78.7072,
+     "world_y_baked": 98.7072,
+     "world_y_editable": 98.82,
+     "material": "Asphalt",
+     "water_above": false
+    },
+    "path_mid": {
+     "sample": [
+      87,
+      37
+     ],
+     "world_x": 150.0,
+     "world_z": 50.0,
+     "height_base_rel": 54.5,
+     "height_rel": 54.5,
+     "world_y_baked": 74.5,
+     "world_y_editable": 74.5,
+     "material": "Cobblestone",
+     "water_above": false
+    },
+    "river_mid": {
+     "sample": [
+      52,
+      47
+     ],
+     "world_x": 10.0,
+     "world_z": 90.0,
+     "height_base_rel": 61.7,
+     "height_rel": 54.7,
+     "world_y_baked": 74.7,
+     "world_y_editable": 81.7,
+     "material": "Mud",
+     "water_above": false
+    },
+    "ridge_mid": {
+     "sample": [
+      35,
+      85
+     ],
+     "world_x": -58.0,
+     "world_z": 242.0,
+     "height_base_rel": 98.34,
+     "height_rel": 113.34,
+     "world_y_baked": 133.34,
+     "world_y_editable": 118.34,
+     "material": "Ground",
+     "water_above": false
+    },
+    "custom_mid": {
+     "sample": [
+      107,
+      92
+     ],
+     "world_x": 230.0,
+     "world_z": 270.0,
+     "height_base_rel": 111.1,
+     "height_rel": 60.0,
+     "world_y_baked": 80.0,
+     "world_y_editable": 131.1,
+     "material": "Ground",
+     "water_above": false
+    }
+   },
+   "splines": {
+    "road": {
+     "uuid": "11111111-1111-4111-8111-111111111111",
+     "component_id": "spline:11111111-1111-4111-8111-111111111111",
+     "points": 4
+    },
+    "path": {
+     "uuid": "22222222-2222-4222-8222-222222222222",
+     "component_id": "spline:22222222-2222-4222-8222-222222222222",
+     "points": 3
+    },
+    "river": {
+     "uuid": "33333333-3333-4333-8333-333333333333",
+     "component_id": "spline:33333333-3333-4333-8333-333333333333",
+     "points": 5
+    },
+    "ridge": {
+     "uuid": "44444444-4444-4444-8444-444444444444",
+     "component_id": "spline:44444444-4444-4444-8444-444444444444",
+     "points": 3
+    },
+    "custom": {
+     "uuid": "66666666-6666-4666-8666-666666666666",
+     "component_id": "spline:66666666-6666-4666-8666-666666666666",
+     "points": 4
+    }
+   },
+   "fingerprints": {
+    "water:level": "3a5ebb04",
+    "spline:11111111-1111-4111-8111-111111111111": "961d66b1",
+    "spline:22222222-2222-4222-8222-222222222222": "b902ac25",
+    "spline:33333333-3333-4333-8333-333333333333": "07a85318",
+    "spline:44444444-4444-4444-8444-444444444444": "747eccc5",
+    "spline:66666666-6666-4666-8666-666666666666": "e308943e",
+    "mesh:qa-marker": "ca896a30"
+   },
+   "object": {
+    "id": "mesh:qa-marker",
+    "world_position": [
+     140.0,
+     84.3,
+     90.0
+    ],
+    "rotation_deg_yxz": [
+     0,
+     30,
+     0
+    ],
+    "scale": [
+     2,
+     1,
+     1
+    ],
+    "note": "asset id is a placeholder: CreateMeshPartAsync is expected to fail, giving a placeholder Part. Rotation must be 30 deg about Y (field name rotation_deg)."
+   },
+   "tolerances": {
+    "height_from_package_payload": 0.0001,
+    "terrain_surface_raycast_studs": 1.0,
+    "note": "voxel surfaces are quantized by occupancy; compare raycast hits to world_y_* within 1 stud on gentle slopes"
+   },
+   "file": "qa-e2e-r2.wfgworld",
+   "reimport_from_r1": {
+    "expected_classification": {
+     "water:level": "unchanged",
+     "spline:11111111-1111-4111-8111-111111111111": "updated_remote",
+     "spline:22222222-2222-4222-8222-222222222222": "unchanged",
+     "spline:33333333-3333-4333-8333-333333333333": "unchanged",
+     "spline:44444444-4444-4444-8444-444444444444": "unchanged",
+     "spline:66666666-6666-4666-8666-666666666666": "new",
+     "mesh:qa-marker": "updated_remote",
+     "spline:55555555-5555-4555-8555-555555555555": "removed"
+    },
+    "note": "with no local edits; 'removed' is a conflict (default preserve). Mesh moved: updated_remote."
+   }
+  },
+  "qa-neg-bad-magic": {
+   "expect": "reject",
+   "reason_class": "malformed.magic",
+   "contract": "1",
+   "notes": "",
+   "file": "qa-neg-bad-magic.wfgworld",
+   "bytes": 119000
+  },
+  "qa-neg-bad-manifest-crc": {
+   "expect": "reject",
+   "reason_class": "checksum.manifest",
+   "contract": "1",
+   "notes": "",
+   "file": "qa-neg-bad-manifest-crc.wfgworld",
+   "bytes": 119000
+  },
+  "qa-neg-bad-payload-crc": {
+   "expect": "reject",
+   "reason_class": "checksum.payload",
+   "contract": "1: every payload has a CRC-32",
+   "notes": "",
+   "file": "qa-neg-bad-payload-crc.wfgworld",
+   "bytes": 119000
+  },
+  "qa-neg-overlapping-payloads": {
+   "expect": "reject",
+   "reason_class": "malformed.overlap",
+   "contract": "1: payloads may not overlap",
+   "notes": "",
+   "file": "qa-neg-overlapping-payloads.wfgworld",
+   "bytes": 118997
+  },
+  "qa-neg-payload-past-eof": {
+   "expect": "reject",
+   "reason_class": "malformed.bounds",
+   "contract": "1: payloads may not extend past the file",
+   "notes": "",
+   "file": "qa-neg-payload-past-eof.wfgworld",
+   "bytes": 118992
+  },
+  "qa-neg-trailing-bytes": {
+   "expect": "reject",
+   "reason_class": "malformed.trailing",
+   "contract": "1: file ends exactly at the last payload",
+   "notes": "",
+   "file": "qa-neg-trailing-bytes.wfgworld",
+   "bytes": 119008
+  },
+  "qa-neg-dims-65536": {
+   "expect": "reject",
+   "reason_class": "limit.samples",
+   "contract": "1: terrain <= 4096 x 4096 samples",
+   "notes": "payload lengths no longer match the claimed dims either; either reason is acceptable, but no allocation of 65536^2 cells may happen",
+   "file": "qa-neg-dims-65536.wfgworld",
+   "bytes": 119020
+  },
+  "qa-neg-dims-4097x2": {
+   "expect": "reject",
+   "reason_class": "limit.samples",
+   "contract": "1: terrain <= 4096 x 4096 samples",
+   "notes": "AMBIGUOUS: the contract writes the limit per axis (4096 x 4096); a reader that checks only the product accepts this",
+   "file": "qa-neg-dims-4097x2.wfgworld",
+   "bytes": 42761
+  },
+  "qa-neg-nan-coordinate": {
+   "expect": "reject",
+   "reason_class": "limit.coordinate",
+   "contract": "1: coordinates finite",
+   "notes": "JSON has a bare NaN token (not valid JSON); a spline-level reader may instead drop the spline with a warning",
+   "file": "qa-neg-nan-coordinate.wfgworld",
+   "bytes": 118997
+  },
+  "qa-neg-inf-coordinate": {
+   "expect": "reject",
+   "reason_class": "limit.coordinate",
+   "contract": "1: coordinates finite",
+   "notes": "reject the package, or (schema 1.2 section 1 rule) mark the spline invalid. x is the valid JSON number 1e400, which overflows to +inf in a double. The fingerprint was computed over the token Infinity, so it will not match either; the coordinate must be rejected first",
+   "file": "qa-neg-inf-coordinate.wfgworld",
+   "bytes": 118999
+  },
+  "qa-neg-coordinate-over-limit": {
+   "expect": "accept_component_invalid",
+   "reason_class": "limit.coordinate",
+   "contract": "1: |v| <= 1 000 000 studs; 1.2 section 1: per-component limit -> component invalid, reported, preserved",
+   "notes": "1.1 text did not say package or component; Rust 0.4 rejects the package",
+   "file": "qa-neg-coordinate-over-limit.wfgworld",
+   "bytes": 119004
+  },
+  "qa-neg-huge-string": {
+   "expect": "accept",
+   "reason_class": "resource.string",
+   "contract": "1: manifest <= 16 MiB (no per-string limit)",
+   "notes": "1 MiB component name: must parse; any UI or Instance name must be truncated (Instance names over 100 chars are cut by Roblox)",
+   "file": "qa-neg-huge-string.wfgworld",
+   "bytes": 1167565
+  },
+  "qa-neg-manifest-length-over-limit": {
+   "expect": "reject",
+   "reason_class": "limit.manifest",
+   "contract": "1: manifest <= 16 MiB",
+   "notes": "header claims 16 MiB + 1 manifest bytes; the file is 34 bytes. Must be rejected before any allocation",
+   "file": "qa-neg-manifest-length-over-limit.wfgworld",
+   "bytes": 34
+  },
+  "qa-neg-too-many-points": {
+   "expect": "accept_component_invalid",
+   "reason_class": "limit.points",
+   "contract": "1: <= 4096 points per spline; 1.2 section 1: per-component limit",
+   "notes": "Rust 0.4 rejects the package",
+   "file": "qa-neg-too-many-points.wfgworld",
+   "bytes": 587368
+  },
+  "qa-neg-too-many-splines": {
+   "expect": "reject",
+   "reason_class": "limit.splines",
+   "contract": "1: <= 2048 splines per package",
+   "notes": "2054 spline components",
+   "file": "qa-neg-too-many-splines.wfgworld",
+   "bytes": 2429162
+  },
+  "qa-neg-unknown-required": {
+   "expect": "reject",
+   "reason_class": "blocked.unknown_required",
+   "contract": "7: unknown required components block the import",
+   "notes": "",
+   "file": "qa-neg-unknown-required.wfgworld",
+   "bytes": 119320
+  },
+  "qa-neg-unknown-optional": {
+   "expect": "accept",
+   "reason_class": "preserved.unknown_optional",
+   "contract": "7: preserved verbatim and reported",
+   "notes": "the record's Preserved value must contain params.opaque exactly",
+   "file": "qa-neg-unknown-optional.wfgworld",
+   "bytes": 119321
+  },
+  "qa-neg-asset-path-dotdot": {
+   "expect": "accept",
+   "reason_class": "safety.asset_path",
+   "contract": "7: local paths are never written: file name only",
+   "notes": "must never be used as a path (no file access, no directory walk); reporting it as an invalid file name is preferred",
+   "file": "qa-neg-asset-path-dotdot.wfgworld",
+   "bytes": 118996
+  },
+  "qa-neg-asset-path-absolute": {
+   "expect": "accept",
+   "reason_class": "safety.asset_path",
+   "contract": "7: file name only",
+   "notes": "same as dot-dot: opaque text, never opened",
+   "file": "qa-neg-asset-path-absolute.wfgworld",
+   "bytes": 119029
+  },
+  "qa-neg-deep-nesting": {
+   "expect": "reject",
+   "reason_class": "malformed.nesting",
+   "contract": "not stated in the contract",
+   "notes": "5000 nested objects in a known component's params: readers must not crash or overflow the stack; rejecting is preferred (serde_json limits depth to 128)",
+   "file": "qa-neg-deep-nesting.wfgworld",
+   "bytes": 149014
+  },
+  "qa-neg-duplicate-component-ids": {
+   "expect": "reject",
+   "reason_class": "malformed.duplicate_id",
+   "contract": "not stated in the contract (ids are reimport keys, section 6)",
+   "notes": "two identical spline:<road uuid> components",
+   "file": "qa-neg-duplicate-component-ids.wfgworld",
+   "bytes": 120126
+  },
+  "qa-neg-spline-uuid-mismatch": {
+   "expect": "accept_component_invalid",
+   "reason_class": "malformed.uuid_mismatch",
+   "contract": "4: id = spline: + uuid; 1.2 section 1: per-component",
+   "notes": "Rust 0.4 accepts it silently (finding); Luau marks the spline invalid",
+   "file": "qa-neg-spline-uuid-mismatch.wfgworld",
+   "bytes": 119000
+  },
+  "qa-e2e-v12": {
+   "expect": "accept",
+   "schema": "1.2",
+   "project_id": "9a5e0c1d2b3f4a5b8c7d6e5f4a3b2c1d",
+   "revision": 1,
+   "world_bounds": {
+    "x": [
+     -200.0,
+     312.0
+    ],
+    "z": [
+     -100.0,
+     284.0
+    ],
+    "y_terrain": [
+     25.3421,
+     162.306
+    ],
+    "water_world_y": 50.0
+   },
+   "voxel_region": {
+    "note": "X/Z exact (origin and spacing are multiples of 4, so no sub-voxel shift). Y must contain y_terrain and water_world_y; exact Y padding is implementation-defined.",
+    "min_xz": [
+     -200.0,
+     -100.0
+    ],
+    "max_xz": [
+     312.0,
+     284.0
+    ],
+    "min_y_at_most": 24,
+    "max_y_at_least": 164,
+    "voxel_columns": [
+     128,
+     96
+    ]
+   },
+   "check_points": {
+    "corner_minx_minz": {
+     "sample": [
+      0,
+      0
+     ],
+     "world_x": -198.0,
+     "world_z": -98.0,
+     "height_base_rel": 11.145,
+     "height_rel": 11.145,
+     "world_y_baked": 31.145,
+     "world_y_editable": 31.145,
+     "material": "Sand",
+     "water_surface_world_y": 50.0,
+     "water_bodies_value": 255
+    },
+    "corner_maxx_minz": {
+     "sample": [
+      127,
+      0
+     ],
+     "world_x": 310.0,
+     "world_z": -98.0,
+     "height_base_rel": 20.7,
+     "height_rel": 20.7,
+     "world_y_baked": 40.7,
+     "world_y_editable": 40.7,
+     "material": "Sand",
+     "water_surface_world_y": 50.0,
+     "water_bodies_value": 255
+    },
+    "corner_minx_maxz": {
+     "sample": [
+      0,
+      95
+     ],
+     "world_x": -198.0,
+     "world_z": 282.0,
+     "height_base_rel": 105.54,
+     "height_rel": 105.54,
+     "world_y_baked": 125.54,
+     "world_y_editable": 125.54,
+     "material": "Ground",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    },
+    "corner_maxx_maxz": {
+     "sample": [
+      127,
+      95
+     ],
+     "world_x": 310.0,
+     "world_z": 282.0,
+     "height_base_rel": 115.7,
+     "height_rel": 115.7,
+     "world_y_baked": 135.7,
+     "world_y_editable": 135.7,
+     "material": "Rock",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    },
+    "peak": {
+     "sample": [
+      12,
+      12
+     ],
+     "world_x": -150.0,
+     "world_z": -50.0,
+     "height_base_rel": 142.306,
+     "height_rel": 142.306,
+     "world_y_baked": 162.306,
+     "world_y_editable": 162.306,
+     "material": "Snow",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    },
+    "lowland_under_water": {
+     "sample": [
+      112,
+      5
+     ],
+     "world_x": 250.0,
+     "world_z": -78.0,
+     "height_base_rel": 24.5,
+     "height_rel": 24.5,
+     "world_y_baked": 44.5,
+     "world_y_editable": 44.5,
+     "material": "Sand",
+     "water_surface_world_y": 50.0,
+     "water_bodies_value": 255
+    },
+    "road_mid": {
+     "sample": [
+      58,
+      62
+     ],
+     "world_x": 34.0,
+     "world_z": 150.0,
+     "height_base_rel": 77.18,
+     "height_rel": 71.5725,
+     "world_y_baked": 91.5725,
+     "world_y_editable": 97.18,
+     "material": "Mud",
+     "water_surface_world_y": 95.7021,
+     "water_bodies_value": 0
+    },
+    "path_mid": {
+     "sample": [
+      81,
+      35
+     ],
+     "world_x": 126.0,
+     "world_z": 42.0,
+     "height_base_rel": 52.02,
+     "height_rel": 51.2394,
+     "world_y_baked": 71.2394,
+     "world_y_editable": 72.02,
+     "material": "Cobblestone",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    },
+    "river_mid": {
+     "sample": [
+      52,
+      47
+     ],
+     "world_x": 10.0,
+     "world_z": 90.0,
+     "height_base_rel": 61.7,
+     "height_rel": 54.1443,
+     "world_y_baked": 74.1443,
+     "world_y_editable": 81.7,
+     "material": "Mud",
+     "water_surface_world_y": 79.8739,
+     "water_bodies_value": 0
+    },
+    "stream_mid": {
+     "sample": [
+      119,
+      40
+     ],
+     "world_x": 278.0,
+     "world_z": 62.0,
+     "height_base_rel": 60.06,
+     "height_rel": 58.399,
+     "world_y_baked": 78.399,
+     "world_y_editable": 80.06,
+     "material": "Mud",
+     "water_surface_world_y": 79.4823,
+     "water_bodies_value": 0
+    },
+    "ridge_mid": {
+     "sample": [
+      35,
+      86
+     ],
+     "world_x": -58.0,
+     "world_z": 246.0,
+     "height_base_rel": 99.34,
+     "height_rel": 119.0754,
+     "world_y_baked": 139.0754,
+     "world_y_editable": 119.34,
+     "material": "Ground",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    },
+    "valley_mid": {
+     "sample": [
+      6,
+      64
+     ],
+     "world_x": -174.0,
+     "world_z": 158.0,
+     "height_base_rel": 75.02,
+     "height_rel": 69.02,
+     "world_y_baked": 89.02,
+     "world_y_editable": 95.02,
+     "material": "Ground",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    },
+    "lake_centre": {
+     "sample": [
+      100,
+      80
+     ],
+     "world_x": 202.0,
+     "world_z": 222.0,
+     "height_base_rel": 73.6943,
+     "height_rel": 73.6943,
+     "world_y_baked": 93.6943,
+     "world_y_editable": 93.6943,
+     "material": "Ground",
+     "water_surface_world_y": 106.971,
+     "water_bodies_value": 1
+    },
+    "inland_pit": {
+     "sample": [
+      25,
+      40
+     ],
+     "world_x": -98.0,
+     "world_z": 62.0,
+     "height_base_rel": 6.4221,
+     "height_rel": 6.4221,
+     "world_y_baked": 26.4221,
+     "world_y_editable": 26.4221,
+     "material": "Grass",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    },
+    "building_centre": {
+     "sample": [
+      85,
+      53
+     ],
+     "world_x": 142.0,
+     "world_z": 114.0,
+     "height_base_rel": 70.34,
+     "height_rel": 70.34,
+     "world_y_baked": 90.34,
+     "world_y_editable": 90.34,
+     "material": "Grass",
+     "water_surface_world_y": null,
+     "water_bodies_value": 0
+    }
+   },
+   "splines": {
+    "road": {
+     "uuid": "00000001-1200-4000-8000-000000000001",
+     "component": "path.road v3"
+    },
+    "path": {
+     "uuid": "00000002-1200-4000-8000-000000000002",
+     "component": "path.trail v2"
+    },
+    "river": {
+     "uuid": "00000003-1200-4000-8000-000000000003",
+     "component": "water.river v3"
+    },
+    "stream": {
+     "uuid": "00000004-1200-4000-8000-000000000004",
+     "component": "water.stream v1"
+    },
+    "ridge": {
+     "uuid": "00000005-1200-4000-8000-000000000005",
+     "component": "terrain.ridge v2"
+    },
+    "valley": {
+     "uuid": "00000006-1200-4000-8000-000000000006",
+     "component": "terrain.valley v1"
+    }
+   },
+   "fingerprints": {
+    "water:level": "cf686a5a",
+    "lake:00000014-1200-4000-8000-000000000014": "0af95e04",
+    "waterfall:00000015-1200-4000-8000-000000000015": "862b1868",
+    "spline:00000001-1200-4000-8000-000000000001": "ee1d181b",
+    "spline:00000002-1200-4000-8000-000000000002": "c84675aa",
+    "spline:00000003-1200-4000-8000-000000000003": "83ba0197",
+    "spline:00000004-1200-4000-8000-000000000004": "a8d77e1b",
+    "spline:00000005-1200-4000-8000-000000000005": "f13a5e32",
+    "spline:00000006-1200-4000-8000-000000000006": "b94284e4",
+    "object:0000001e-1200-4000-8000-00000000001e": "9b39d0ff",
+    "mesh:7": "1472c52b",
+    "vegetation:00000028-1200-4000-8000-000000000028": "3224932b",
+    "vegetation:00000029-1200-4000-8000-000000000029": "1b75ec6e",
+    "vegetation:0000002a-1200-4000-8000-00000000002a": "9d38bacf",
+    "vegetation:0000002b-1200-4000-8000-00000000002b": "f264b85c",
+    "vegetation:0000002c-1200-4000-8000-00000000002c": "1ccab5a5",
+    "vegetation:0000002d-1200-4000-8000-00000000002d": "61c43215"
+   },
+   "object": {
+    "id": "object:0000001e-1200-4000-8000-00000000001e",
+    "layer": "props",
+    "world_position": [
+     -20.0,
+     68.60000000000097,
+     40.0
+    ],
+    "rotation_deg_yxz": [
+     0,
+     45,
+     0
+    ],
+    "scale": [
+     1,
+     2,
+     1
+    ],
+    "pivot": "bottom",
+    "expected": "placeholder Part Size (4, 8, 4), Transparency 0.5, SmoothPlastic, CanCollide false, Name 'QA crate (placeholder)', AssetStatus 'missing', under Workspace/Astraeus World/<project-id>/Objects/props, bottom centre at world_position",
+    "legacy_mesh": {
+     "id": "mesh:7",
+     "migrates_to": "object placement in layer default, rotation 90 deg about Y, placeholder 4^3"
+    }
+   },
+   "tolerances": {
+    "height_from_package_payload": 0.0001,
+    "terrain_surface_raycast_studs": 1.0,
+    "note": "voxel surfaces are quantized by occupancy; compare raycast hits to world_y_* within 1 stud on gentle slopes"
+   },
+   "water": {
+    "ocean_coverage": "mask",
+    "ocean_samples": 1584,
+    "lake_samples": 152,
+    "lake_surface_world_y": 106.971,
+    "inland_pit_must_be_dry": true,
+    "waterfall": "metadata only: listed in the preview and the record, creates nothing",
+    "note": "water_surface_world_y per check point is section 8.2 W computed on the final (baked) heights; null = dry column"
+   },
+   "vegetation": {
+    "layers": {
+     "Meadow": {
+      "uuid": "00000028-1200-4000-8000-000000000028",
+      "method": "material"
+     },
+     "Mixed flowers": {
+      "uuid": "00000029-1200-4000-8000-000000000029",
+      "method": "clusters"
+     },
+     "Riverbank reeds": {
+      "uuid": "0000002a-1200-4000-8000-00000000002a",
+      "method": "riverbank"
+     },
+     "Alpine sparse": {
+      "uuid": "0000002b-1200-4000-8000-00000000002b",
+      "method": "uniform"
+     },
+     "Forest ground cover": {
+      "uuid": "0000002c-1200-4000-8000-00000000002c",
+      "method": "patches"
+     },
+     "Road and building exclusion": {
+      "uuid": "0000002d-1200-4000-8000-00000000002d",
+      "method": "poisson"
+     }
+    },
+    "sort_order": [
+     "Alpine sparse",
+     "Meadow",
+     "Mixed flowers",
+     "Riverbank reeds",
+     "Forest ground cover",
+     "Road and building exclusion"
+    ],
+    "invariants": [
+     "every instance lies inside the footprint and inside its own 64-stud cell anchored at the package origin (cell ids c<cx>_<cz>)",
+     "Meadow: every instance stands on Grass (nearest-sample material) with slope <= 30 deg; same-layer instances >= 3 studs apart",
+     "Mixed flowers: only on Grass or LeafyGrass; species shares roughly 5:3:1 (Red:Yellow:Blue)",
+     "Riverbank reeds: every instance within hw + 7 studs of the river or stream centreline and never under water",
+     "Alpine sparse: every instance at relative terrain height >= 100; category hero",
+     "Forest ground cover: at most 3000 instances (budget x tier); cell c2_1 holds only the one manual instance; CastShadow false (clump)",
+     "Road and building exclusion: no instance with (distance to road centreline - hw) < 6; none inside mask.buildings (x 120..160, z 100..130); none within 4 studs of an Alpine sparse instance",
+     "tiers: LOW subset of MEDIUM subset of HIGH (same seed)",
+     "no instance below the section 8.2 water surface (underwater false for every layer)",
+     "generated BaseParts: Anchored, CanCollide false, CanTouch false, CanQuery false, no attributes, tags or scripts"
+    ],
+    "note": "placement lists are not computed here (section 10 golden vectors come from the Rust vegetation_golden); these invariants are checked independently on the result"
+   },
+   "hash_anchor_vectors": "section 10.2 table re-derived independently in Python on 2026-11-23: all 14 values match",
+   "file": "qa-e2e-v12.wfgworld"
+  },
+  "qa-v12-neg-asset-id-format": {
+   "expect": "accept_component_invalid",
+   "reason_class": "limit.asset_id",
+   "contract": "1: asset id matches ^[1-9][0-9]{0,15}$",
+   "notes": "",
+   "schema": "1.2",
+   "file": "qa-v12-neg-asset-id-format.wfgworld",
+   "bytes": 160255
+  },
+  "qa-v12-neg-cell-size": {
+   "expect": "accept_component_invalid",
+   "reason_class": "limit.vegetation",
+   "contract": "10.1: cell_size must be 64",
+   "notes": "",
+   "schema": "1.2",
+   "file": "qa-v12-neg-cell-size.wfgworld",
+   "bytes": 160241
+  },
+  "qa-v12-neg-closed-stream": {
+   "expect": "accept_component_invalid",
+   "reason_class": "malformed.closed_stream",
+   "contract": "4: never closed for river or stream",
+   "notes": "",
+   "schema": "1.2",
+   "file": "qa-v12-neg-closed-stream.wfgworld",
+   "bytes": 160240
+  },
+  "qa-v12-neg-lake-index-255": {
+   "expect": "accept_component_invalid",
+   "reason_class": "limit.lake_index",
+   "contract": "1 and 8.1: lake index 1-254",
+   "notes": "",
+   "schema": "1.2",
+   "file": "qa-v12-neg-lake-index-255.wfgworld",
+   "bytes": 160243
+  },
+  "qa-v12-neg-long-name": {
+   "expect": "accept",
+   "reason_class": "string.truncate",
+   "contract": "1: names <= 80 chars, control characters replaced by spaces",
+   "notes": "expected name: 'Crate  ' followed by 73 N (80 chars)",
+   "schema": "1.2",
+   "file": "qa-v12-neg-long-name.wfgworld",
+   "bytes": 160446
+  },
+  "qa-v12-neg-too-many-layers": {
+   "expect": "reject",
+   "reason_class": "limit.vegetation_layers",
+   "contract": "1: <= 64 vegetation layers per package (package-wide)",
+   "notes": "70 layers",
+   "schema": "1.2",
+   "file": "qa-v12-neg-too-many-layers.wfgworld",
+   "bytes": 258333
+  },
+  "qa-v12-neg-mask-dims": {
+   "expect": "reject",
+   "reason_class": "malformed.mask_dims",
+   "contract": "1: mask payload dims must equal world.samples",
+   "notes": "AMBIGUOUS: payload-level rule; package reject assumed (alternative: every layer referencing the mask is invalid)",
+   "schema": "1.2",
+   "file": "qa-v12-neg-mask-dims.wfgworld",
+   "bytes": 160241
+  }
+ }
+}

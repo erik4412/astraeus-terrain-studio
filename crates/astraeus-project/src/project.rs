@@ -95,6 +95,12 @@ struct Manifest {
     export_revision: u64,
     #[serde(default)]
     imports: Vec<astraeus_core::document::ImportRecord>,
+    // [wave2:B] begin vegetation layers and masks
+    #[serde(default)]
+    vegetation: Vec<astraeus_core::vegetation::VegetationLayer>,
+    #[serde(default)]
+    veg_masks: std::collections::BTreeMap<String, ChunkRef>,
+    // [wave2:B] end
 }
 
 const FORMAT_NAME: &str = "astraeus-terrain-project";
@@ -156,6 +162,9 @@ pub fn encode_document(doc: &Document) -> Vec<u8> {
     let protect = blob.put_f32(&doc.protect);
     let selection = blob.put_f32(&doc.selection);
     let material_paint = blob.put_u8(&doc.material_paint);
+    // [wave2:B] begin
+    let veg_masks = doc.veg_masks.iter().map(|(id, m)| (id.clone(), blob.put_u8(m))).collect();
+    // [wave2:B] end
     let manifest = Manifest {
         format: FORMAT_NAME.into(),
         format_version: VERSION,
@@ -186,6 +195,10 @@ pub fn encode_document(doc: &Document) -> Vec<u8> {
         project_id: doc.project_id.clone(),
         export_revision: doc.export_revision,
         imports: doc.imports.clone(),
+        // [wave2:B] begin
+        vegetation: doc.vegetation.clone(),
+        veg_masks,
+        // [wave2:B] end
     };
     let json = serde_json::to_vec_pretty(&manifest).expect("manifest serialises");
     let mut out = Vec::with_capacity(32 + json.len() + blob.0.len());
@@ -309,6 +322,29 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
             }
         }
     };
+    // [wave2:B] begin vegetation masks and layers
+    let mut veg_masks = std::collections::BTreeMap::new();
+    if m.veg_masks.len() > astraeus_core::vegetation::MAX_MASKS || m.vegetation.len() > astraeus_core::vegetation::MAX_LAYERS {
+        return Err(bad("too many vegetation layers or masks"));
+    }
+    for (id, c) in &m.veg_masks {
+        if !astraeus_core::vegetation::valid_mask_payload(id) || c.kind != "u8" {
+            return Err(bad(format!("vegetation mask '{id}' is invalid")));
+        }
+        let r = match c.constant {
+            Some(v) => TiledRaster::new(spec.columns, spec.rows, v as u8),
+            None => {
+                let data = chunk(blob, c, n as u64, "vegetation mask")?;
+                furthest = furthest.max(c.offset + c.length);
+                TiledRaster::from_slice(spec.columns, spec.rows, data)
+            }
+        };
+        veg_masks.insert(id.clone(), r);
+    }
+    for l in &m.vegetation {
+        l.validate().map_err(|e| bad(format!("vegetation layer '{}': {e}", l.name)))?;
+    }
+    // [wave2:B] end
     if furthest != blob.len() as u64 {
         return Err(bad("unexpected trailing or missing data"));
     }
@@ -355,6 +391,10 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
         project_id: if m.project_id.is_empty() { astraeus_core::document::new_project_id() } else { m.project_id },
         export_revision: m.export_revision,
         imports: m.imports,
+        // [wave2:B] begin
+        vegetation: m.vegetation,
+        veg_masks,
+        // [wave2:B] end
     })
 }
 

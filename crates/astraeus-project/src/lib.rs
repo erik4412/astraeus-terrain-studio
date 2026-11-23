@@ -11,6 +11,9 @@ pub mod luau;
 pub mod obj;
 pub mod project;
 pub mod wfg;
+// [wave2:B] begin
+pub mod wfg_vegetation;
+// [wave2:B] end
 
 pub use export::{ExportContext, ExportReport, ExportSettings, Resolution};
 pub use format::ProjectError;

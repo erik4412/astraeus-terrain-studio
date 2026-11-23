@@ -155,6 +155,10 @@ pub struct Document {
     /// Incremented on every Worldforger package export.
     pub export_revision: u64,
     pub imports: Vec<ImportRecord>,
+    // [wave2:B] begin vegetation layers and their masks (payload id `mask.<id>` → u8 raster)
+    pub vegetation: Vec<crate::vegetation::VegetationLayer>,
+    pub veg_masks: std::collections::BTreeMap<String, TiledRaster<u8>>,
+    // [wave2:B] end
 }
 
 #[derive(Debug, PartialEq)]
@@ -197,6 +201,10 @@ impl Document {
             project_id: new_project_id(),
             export_revision: 0,
             imports: vec![],
+            // [wave2:B] begin
+            vegetation: vec![],
+            veg_masks: Default::default(),
+            // [wave2:B] end
         };
         let id = d.add_layer("Sculpt", LayerSource::Sculpt, None);
         d.active_layer = id;
@@ -491,6 +499,11 @@ impl Document {
                 bytes += m.unshared_tiles(pl.and_then(|p| p.mask.as_ref())) * f;
             }
         }
+        // [wave2:B] begin
+        for (id, m) in &self.veg_masks {
+            bytes += m.unshared_tiles(prev.and_then(|p| p.veg_masks.get(id))) * u;
+        }
+        // [wave2:B] end
         bytes + 4096
     }
 

@@ -31,6 +31,13 @@ pub struct VegSpline {
     pub pl: Vec<SampleF32>,
 }
 
+impl VegSpline {
+    /// The enabled splines of a document or package, with their §5.4 f32 polylines.
+    pub fn from_splines(splines: &[crate::spline::Spline]) -> Vec<VegSpline> {
+        splines.iter().filter(|s| s.enabled).map(|s| VegSpline { uuid: s.uuid.clone(), kind: s.kind.slug().into(), pl: s.polyline_f32() }).collect()
+    }
+}
+
 /// §8.2 column water surface relative to `origin.y` at package (x, z), without the dry test.
 pub type WaterFn<'a> = &'a (dyn Fn(f64, f64) -> Option<f64> + Sync);
 
@@ -720,4 +727,162 @@ impl Staged {
 /// The boundary-doc entry point: placements of layer `index` at tier factor `tier`, by cell.
 pub fn place_layer(ctx: &PlaceCtx, layers: &[VegetationLayer], index: usize, tier: f64) -> BTreeMap<(u32, u32), Vec<Placement>> {
     stage(ctx, layers, index).finish(ctx, &layers[index], tier).cells
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::Material;
+    use crate::vegetation::{AvoidLayer, MaskRef, Method, Species};
+
+    struct World {
+        h: Vec<f32>,
+        m: Vec<u8>,
+        mask: Vec<u8>,
+    }
+
+    const C: u32 = 80; // 320 × 240 studs at 4: 5 × 4 cells, partial last row
+    const R: u32 = 60;
+
+    fn world() -> World {
+        let mut h = vec![];
+        let mut m = vec![];
+        let mut mask = vec![];
+        for j in 0..R {
+            for i in 0..C {
+                h.push(if i < 40 { 10.0 } else { 10.0 + (i - 40) as f32 * 2.0 }); // flat west, 26.6° east
+                m.push(if j < 30 { Material::Grass } else { Material::Rock }.index());
+                mask.push(if i < 20 { 255 } else { 0 });
+            }
+        }
+        World { h, m, mask }
+    }
+
+    fn ctx(w: &World) -> PlaceCtx<'_> {
+        let grid = Grid { ox: -160.0, oz: -120.0, spacing: 4.0, cols: C, rows: R, heights: &w.h };
+        let mut masks = BTreeMap::new();
+        masks.insert("mask.a".to_string(), w.mask.as_slice());
+        PlaceCtx::new(grid, &w.m, masks, vec![], None)
+    }
+
+    fn layer(method: Method, density: f64, spacing: f64) -> VegetationLayer {
+        let mut l = VegetationLayer::new("t", 9);
+        l.uuid = "00000000-0000-4000-8000-00000000abcd".into();
+        l.placement.method = method;
+        l.placement.density = density;
+        l.placement.min_spacing = spacing;
+        l.rules.slope_deg = [None, None];
+        l.species.push(Species::new("B", 2.0, [1.0, 2.0], [1.0; 3], [1.0; 3]));
+        l.normalize();
+        l
+    }
+
+    fn keys(p: &Placed) -> Vec<(u32, u32, u32)> {
+        p.cells.values().flatten().map(|q| (q.cell.0, q.cell.1, q.k)).collect()
+    }
+
+    #[test]
+    fn deterministic_and_tier_subsets() {
+        let w = world();
+        let c = ctx(&w);
+        for m in [Method::Uniform, Method::Poisson, Method::Clusters, Method::Patches] {
+            let ls = vec![layer(m, 20.0, 2.0)];
+            let a = stage(&c, &ls, 0);
+            let b = stage(&ctx(&w), &ls, 0);
+            assert_eq!(a.cands, b.cands, "{m:?} not deterministic");
+            let lo = keys(&a.finish(&c, &ls[0], 0.25));
+            let mid = keys(&a.finish(&c, &ls[0], 0.5));
+            let hi = keys(&a.finish(&c, &ls[0], 1.0));
+            assert!(!lo.is_empty() && lo.len() < mid.len() && mid.len() < hi.len(), "{m:?}");
+            assert!(lo.iter().all(|k| mid.contains(k)) && mid.iter().all(|k| hi.contains(k)), "{m:?} tiers are not subsets");
+            assert_eq!(place_layer(&c, &ls, 0, 0.5).values().flatten().count(), mid.len());
+        }
+    }
+
+    #[test]
+    fn spacing_holds_across_cell_borders() {
+        let w = world();
+        let c = ctx(&w);
+        let ls = vec![layer(Method::Uniform, 60.0, 3.0)];
+        let st = stage(&c, &ls, 0);
+        assert!(st.eligible > st.cands.len(), "spacing dropped nothing");
+        let mut across = 0;
+        for (i, a) in st.cands.iter().enumerate() {
+            for b in &st.cands[i + 1..] {
+                let d2 = (a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z);
+                assert!(d2 >= 9.0, "two spaced candidates {d2}² apart");
+                across += (a.ci != b.ci && d2 < 36.0) as usize;
+            }
+        }
+        assert!(across > 0, "no neighbours across cell borders were checked");
+    }
+
+    #[test]
+    fn filters() {
+        let w = world();
+        let c = ctx(&w);
+        let mut l = layer(Method::Poisson, 10.0, 0.0);
+        l.rules.materials.allow = vec!["Grass".into()];
+        let p = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        assert!(p.cells.values().flatten().all(|q| q.z < -120.0 + 120.0), "material allow leaked");
+        l.rules.materials.allow.clear();
+        l.rules.slope_deg = [None, Some(10.0)];
+        l.normalize();
+        let p = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        assert!(p.total() > 0 && p.cells.values().flatten().all(|q| q.x < -160.0 + 164.0), "slope filter leaked");
+        l.rules.slope_deg = [None, None];
+        l.normalize();
+        l.rules.masks.require.push(MaskRef { payload: "mask.a".into(), threshold: 0.5 });
+        let p = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        assert!(p.total() > 0 && p.cells.values().flatten().all(|q| q.x < -160.0 + 80.0), "require mask leaked");
+        l.rules.masks.require.clear();
+        l.rules.masks.exclude.push(MaskRef { payload: "mask.a".into(), threshold: 0.5 });
+        let p = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        assert!(p.total() > 0 && p.cells.values().flatten().all(|q| q.x >= -160.0 + 80.0), "exclude mask leaked");
+        l.rules.elevation = [Some(20.0), None];
+        let p = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        assert!(p.cells.values().flatten().all(|q| q.y + 0.2 * 2.0 >= 20.0 - 1e-9), "elevation filter leaked");
+    }
+
+    #[test]
+    fn budget_keeps_lowest_keys_and_locked_cells_are_empty() {
+        let w = world();
+        let c = ctx(&w);
+        let mut l = layer(Method::Poisson, 20.0, 0.0);
+        let full = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        l.budget = 100;
+        let cut = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        assert!(cut.budget_hit && cut.total() == 100 && full.total() > 100);
+        let mut all: Vec<(u32, u32, u32)> = full.cells.values().flatten().map(|q| (q.keep, q.cell.1 * 5 + q.cell.0, q.k)).collect();
+        all.sort();
+        let mut want: Vec<(u32, u32)> = all[..100].iter().map(|t| (t.1, t.2)).collect();
+        let mut got: Vec<(u32, u32)> = cut.cells.values().flatten().map(|q| (q.cell.1 * 5 + q.cell.0, q.k)).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        l.budget = 200_000;
+        l.locked_cells = vec!["c1_1".into()];
+        let p = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
+        assert!(!p.cells.contains_key(&(1, 1)) && full.cells.contains_key(&(1, 1)));
+    }
+
+    #[test]
+    fn avoidance_only_of_earlier_layers() {
+        let w = world();
+        let c = ctx(&w);
+        let mut a = layer(Method::Poisson, 10.0, 0.0);
+        a.uuid = "a".into();
+        let mut b = layer(Method::Poisson, 20.0, 0.0);
+        b.uuid = "b".into();
+        b.rules.avoid_layers.push(AvoidLayer { layer: "a".into(), distance: 4.0 });
+        let ls = vec![a.clone(), b.clone()];
+        let st = stage(&c, &ls, 1);
+        assert!(st.avoided.iter().any(|x| *x) && st.warnings.is_empty());
+        let all = stage_all(&c, &ls);
+        assert_eq!(all[1].avoided, st.avoided);
+        // b may not avoid a layer that sorts after it.
+        a.priority = 5;
+        let st = stage(&c, &[a, b], 1);
+        assert!(st.avoided.iter().all(|x| !*x) && st.warnings.len() == 1);
+    }
 }

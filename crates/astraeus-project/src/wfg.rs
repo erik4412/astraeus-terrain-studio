@@ -527,6 +527,12 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         let ctx = ExportCtx { spec: s, heights: composite.heights(), materials: &mats, bodies: None, splines: &doc.splines, project_id: &doc.project_id, revision: doc.export_revision + 1 };
         // Component exporters that add payloads hook in here (agent B: vegetation, see docs/wave2-module-boundaries.md).
         let _ = &ctx;
+        // [wave2:B] begin vegetation exporter
+        let (veg_comps, veg_payloads) = crate::wfg_vegetation::export_components(doc, &ctx);
+        comps.extend(veg_comps);
+        extra.extend(veg_payloads);
+        summary.warnings.extend(crate::wfg_vegetation::export_warnings(doc));
+        // [wave2:B] end
     }
     for c in &comps {
         let line = format!("{} ({})", c.name, c.type_);

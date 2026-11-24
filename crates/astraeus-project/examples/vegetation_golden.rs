@@ -12,6 +12,8 @@
 //! §10.9 pfp per cell. Compare integers exactly and doubles with |Δ| ≤ 1e-9.
 //!
 //! Usage: cargo run -p astraeus-project --example vegetation_golden -- <dir>
+//!        cargo run --release -p astraeus-project --example vegetation_golden -- --bench
+//!        (placement time for a 2048 × 1536-sample world, every QA preset scene, each tier)
 
 use std::collections::BTreeMap;
 
@@ -223,7 +225,59 @@ fn pfp(list: &[Placement]) -> String {
     format!("{:08x}", str_hash(&s))
 }
 
+/// Times staging and each tier for all six preset scenes on a 2048 × 1536 world at 4 studs.
+fn bench() {
+    use astraeus_core::vegetation::presets::{Scene, scene};
+    use astraeus_project::wfg_vegetation::PlaceInputs;
+    let (c, r) = (2048u32, 1536u32);
+    let spec = TerrainSpec { columns: c, rows: r, spacing: 4.0, origin: [-4096.0, 0.0, -3072.0] };
+    let mut h = Vec::with_capacity((c * r) as usize);
+    for j in 0..r {
+        for i in 0..c {
+            let (x, z) = (i as f32, j as f32);
+            h.push(20.0 + 14.0 * (x * 0.013).sin() * (z * 0.011).cos() + 6.0 * (x * 0.071 + z * 0.05).sin() + (x - 200.0).min(0.0) * 0.2);
+        }
+    }
+    let mats: Vec<u8> = h.iter().enumerate().map(|(k, v)| if *v > 36.0 { Material::Rock } else if k % 2048 < 300 { Material::LeafyGrass } else { Material::Grass }.index()).collect();
+    let mut doc = astraeus_core::Document::from_base(&astraeus_core::Heightfield::from_raw(spec, h.clone()).unwrap());
+    doc.water_level = Some(4.0);
+    let road = spline(1, SplineKind::Road, 12.0, &[(-4000.0, -3000.0, 20.0), (-1000.0, 0.0, 22.0), (1500.0, -500.0, 24.0), (4000.0, 3000.0, 20.0)]);
+    let river = spline(2, SplineKind::River, 18.0, &[(-4000.0, 2800.0, 6.0), (-1500.0, 1200.0, 5.0), (800.0, 1800.0, 4.5), (4000.0, -2000.0, 4.0)]);
+    doc.splines = vec![road, river];
+    let mut forest = astraeus_core::TiledRaster::new(c, r, 0u8);
+    forest.update_rect(astraeus_core::Rect { x0: 200, y0: 200, x1: 1200, y1: 1000 }, |_, _, v| *v = 255);
+    doc.veg_masks.insert("mask.forest".into(), forest);
+    doc.veg_masks.insert("mask.buildings".into(), astraeus_core::TiledRaster::new(c, r, 0u8));
+    for (n, sc) in Scene::ALL.into_iter().enumerate() {
+        doc.vegetation.extend(scene(sc, 100 + n as u32).0);
+    }
+    for l in &mut doc.vegetation {
+        l.normalize();
+    }
+    let t = std::time::Instant::now();
+    let inputs = PlaceInputs::from_doc(&doc, &h, &mats);
+    let prep_ms = t.elapsed().as_secs_f64() * 1000.0;
+    inputs.with_ctx(|ctx| {
+        let t = std::time::Instant::now();
+        let staged = stage_all(ctx, &doc.vegetation);
+        let stage_ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!("world 2048x1536 samples (8192x6144 studs, {} cells), {} layers (6 QA scenes)", ctx.cell_dims().0 * ctx.cell_dims().1, doc.vegetation.len());
+        println!("inputs (water bodies, shoreline bake, polylines) {prep_ms:.0} ms; stage steps 1-10 all layers {stage_ms:.0} ms; eligible+spaced {}", staged.iter().map(|s| s.cands.len()).sum::<usize>());
+        for t in [Tier::Low, Tier::Medium, Tier::High] {
+            let t0 = std::time::Instant::now();
+            let n: usize = doc.vegetation.iter().zip(&staged).map(|(l, s)| s.finish(ctx, l, l.tier_factor(t)).total()).sum();
+            println!("  {:6} finish {:6.1} ms, {n} placements; full place_layer per tier = stage + finish", t.label(), t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        for (l, s) in doc.vegetation.iter().zip(&staged) {
+            println!("    {:32} eligible {:8} spaced {:8} HIGH {:8}", l.name, s.eligible, s.cands.len(), s.finish(ctx, l, l.tiers.high).total());
+        }
+    });
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--bench") {
+        return bench();
+    }
     let dir = std::env::args().nth(1).unwrap_or_else(|| "tests/fixtures/vegetation".into());
     let spec = spec();
     let h = heights();

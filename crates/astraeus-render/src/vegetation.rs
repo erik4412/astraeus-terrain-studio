@@ -322,3 +322,78 @@ mod tests {
         assert_eq!(std::mem::size_of::<super::VegInstance>(), 64);
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::{Camera, ColorMode, FrameInputs, ViewOptions, ViewportRenderer};
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Preview frame time on the local GPU: `cargo test -p astraeus-render --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn preview_frame_time() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&Default::default())).expect("device");
+        let spec = astraeus_core::TerrainSpec { columns: 2048, rows: 1536, spacing: 4.0, origin: [-4096.0, 0.0, -3072.0] };
+        let field = astraeus_core::Heightfield::flat(spec, 10.0).unwrap();
+        let mut r = ViewportRenderer::new(&device, &queue, &field);
+        r.upload_materials(&queue, spec.full_rect(), &vec![7u8; spec.sample_count()]);
+        let palette = [[0.3f32, 0.5, 0.2]; 22];
+        let mut cam = Camera::default();
+        cam.target = glam::Vec3::new(0.0, 10.0, 0.0);
+        cam.distance = 300.0;
+        let view = ViewOptions { color_mode: ColorMode::Material, wireframe: false, contour_interval: 0.0, grid: false, show_protection: false, show_selection: false, show_layer_mask: false, water: false };
+        let mut frame = |r: &mut ViewportRenderer| {
+            r.render(&device, &queue, FrameInputs { size: [1920, 1080], camera: &cam, field: &field, color_range: (0.0, 20.0), brush: None, view, water_y: None, lines: &[], triangles: &[], meshes: &[], palette: &palette });
+            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        };
+        let time = |r: &mut ViewportRenderer, frame: &mut dyn FnMut(&mut ViewportRenderer)| {
+            for _ in 0..5 {
+                frame(r);
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..30 {
+                frame(r);
+            }
+            t.elapsed().as_secs_f64() * 1000.0 / 30.0
+        };
+        r.vegetation.opts.instances = false;
+        let base = time(&mut r, &mut frame);
+        println!("adapter: {:?}", adapter.get_info().name);
+        println!("terrain only 1920x1080 MSAA4, 2048x1536 grid: {base:.2} ms");
+        for n in [100_000u32, 400_000, 1_000_000] {
+            let mut h = 1u32;
+            let inst: Vec<VegInstance> = (0..n)
+                .map(|k| {
+                    h = astraeus_core::vegetation::hash::mix(h, k);
+                    let u = |s| astraeus_core::vegetation::hash::u01(astraeus_core::vegetation::hash::mix(h, s)) as f32;
+                    let hero = k % 20 == 0;
+                    VegInstance { pos: [u(1) * 1600.0 - 800.0, 10.0, u(2) * 1600.0 - 800.0], kind: hero as u32 as f32, size: if hero { [4.0, 12.0, 4.0] } else { [1.2, 2.0, 1.2] }, hash: u(3), dir: [1.0, 0.0], lean: [0.0, 0.0], color: [0.3, 0.6, 0.2, 1.0] }
+                })
+                .collect();
+            let (clumps, heroes): (Vec<_>, Vec<_>) = inst.into_iter().partition(|i| i.kind < 0.5);
+            let nc = clumps.len() as u32;
+            let all: Vec<VegInstance> = clumps.into_iter().chain(heroes).collect();
+            r.vegetation.set_instances(&device, &queue, &all, nc);
+            r.vegetation.opts = VegOptions { instances: true, heat: true, cells: true, native_grass: Some(2.0), ..Default::default() };
+            r.vegetation.set_heat(&device, &queue, (128, 96), &vec![120u8; 128 * 96 * 4], [-4096.0, -3072.0]);
+            let ms = time(&mut r, &mut frame);
+            println!("{n:>8} proxies + heat + cells + native grass ({} tufts): {ms:.2} ms (+{:.2})", (2 * r.vegetation.opts.grass_radius + 1).pow(2), ms - base);
+        }
+    }
+}

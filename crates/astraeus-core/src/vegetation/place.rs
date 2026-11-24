@@ -38,6 +38,69 @@ impl VegSpline {
     }
 }
 
+/// A polyline with bounding boxes over runs of segments, for exact culled nearest-point queries.
+/// Results equal `water::nearest_on_polyline` over the whole polyline (same segment chosen, same
+/// tie rule), because only runs whose box lies farther than a known upper bound are skipped.
+pub struct Chunked<'a> {
+    pub pl: &'a [SampleF32],
+    boxes: Vec<(usize, [f64; 4])>,
+    /// Largest half-width on the polyline.
+    pub max_hw: f64,
+}
+
+const RUN: usize = 32;
+const MARGIN: f64 = 1e-6;
+
+impl<'a> Chunked<'a> {
+    pub fn new(pl: &'a [SampleF32]) -> Self {
+        let mut boxes = vec![];
+        let mut s = 0;
+        while s + 1 < pl.len() {
+            let e = (s + RUN).min(pl.len() - 1);
+            let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for q in &pl[s..=e] {
+                b = [b[0].min(q.x as f64), b[1].min(q.z as f64), b[2].max(q.x as f64), b[3].max(q.z as f64)];
+            }
+            boxes.push((s, b));
+            s = e;
+        }
+        Self { pl, boxes, max_hw: pl.iter().map(|q| q.w as f64 * 0.5).fold(0.0, f64::max) }
+    }
+
+    fn lb(b: &[f64; 4], x: f64, z: f64) -> f64 {
+        let dx = (b[0] - x).max(x - b[2]).max(0.0);
+        let dz = (b[1] - z).max(z - b[3]).max(0.0);
+        (dx * dx + dz * dz).sqrt()
+    }
+
+    /// Lower bound of the distance from (x, z) to the polyline.
+    pub fn min_lb(&self, x: f64, z: f64) -> f64 {
+        self.boxes.iter().map(|(_, b)| Self::lb(b, x, z)).fold(f64::INFINITY, f64::min)
+    }
+
+    /// (distance, y, half-width) of the nearest point, identical to `nearest_on_polyline`.
+    pub fn nearest(&self, x: f64, z: f64) -> Option<(f64, f64, f64)> {
+        if self.pl.len() < 2 {
+            return nearest_on_polyline(self.pl, x, z);
+        }
+        let run = |s: usize| nearest_on_polyline(&self.pl[s..=(s + RUN).min(self.pl.len() - 1)], x, z);
+        let (k, _) = self.boxes.iter().enumerate().min_by(|a, b| Self::lb(&a.1.1, x, z).total_cmp(&Self::lb(&b.1.1, x, z)))?;
+        let upper = run(self.boxes[k].0)?.0 + MARGIN;
+        let mut best: Option<(f64, f64, f64)> = None;
+        for (s, b) in &self.boxes {
+            if Self::lb(b, x, z) > upper {
+                continue;
+            }
+            if let Some(r) = run(*s)
+                && best.is_none_or(|bb| r.0 < bb.0)
+            {
+                best = Some(r);
+            }
+        }
+        best
+    }
+}
+
 /// §8.2 column water surface relative to `origin.y` at package (x, z), without the dry test.
 pub type WaterFn<'a> = &'a (dyn Fn(f64, f64) -> Option<f64> + Sync);
 
@@ -172,7 +235,7 @@ struct Prep<'c> {
     exclude: Vec<(Option<&'c [u8]>, f64)>,
     density: Option<Option<&'c [u8]>>,
     patches: Option<(f64, f64, f64)>,
-    distance: Vec<(Vec<&'c [SampleF32]>, Measure, Option<f64>, Option<f64>, f64)>,
+    distance: Vec<(Vec<Chunked<'c>>, Measure, Option<f64>, Option<f64>, f64)>,
     underwater: bool,
     shoreline: Option<(i64, f64)>,
     locked: HashSet<(u32, u32)>,
@@ -194,7 +257,7 @@ fn prep<'c>(ctx: &'c PlaceCtx, l: &VegetationLayer) -> Prep<'c> {
         distance: r
             .distance
             .iter()
-            .map(|d| (ctx.targets(std::slice::from_ref(&d.target), d.splines.as_ref()).into_iter().map(|s| s.pl.as_slice()).collect(), d.measure, d.min, d.max, d.fade))
+            .map(|d| (ctx.targets(std::slice::from_ref(&d.target), d.splines.as_ref()).into_iter().map(|s| Chunked::new(&s.pl)).collect(), d.measure, d.min, d.max, d.fade))
             .collect(),
         underwater: r.underwater,
         shoreline: (l.placement.method == Method::Shoreline).then(|| ((l.placement.shoreline.band / ctx.grid.spacing).ceil() as i64, l.placement.shoreline.max_above)),
@@ -275,7 +338,7 @@ fn evaluate(ctx: &PlaceCtx, p: &Prep, x: f64, z: f64) -> Option<(f64, f64)> {
     for (pls, measure, min, max, fade) in &p.distance {
         let mut dist = f64::INFINITY;
         for pl in pls {
-            if let Some((d, _, hw)) = nearest_on_polyline(pl, x, z) {
+            if let Some((d, _, hw)) = pl.nearest(x, z) {
                 dist = dist.min(if *measure == Measure::Edge { d - hw } else { d });
             }
         }
@@ -864,6 +927,24 @@ mod tests {
         l.locked_cells = vec!["c1_1".into()];
         let p = stage(&c, std::slice::from_ref(&l), 0).finish(&c, &l, 1.0);
         assert!(!p.cells.contains_key(&(1, 1)) && full.cells.contains_key(&(1, 1)));
+    }
+
+    #[test]
+    fn chunked_nearest_equals_full_scan() {
+        let mut sp = crate::spline::Spline::new(1, crate::spline::SplineKind::Road, "r", crate::spline::ControlPoint::new(-300.0, -200.0, 0.0));
+        for (x, z) in [(-100.0, 150.0), (50.0, -80.0), (60.0, -79.0), (300.0, 260.0), (-250.0, 240.0)] {
+            sp.points.push(crate::spline::ControlPoint::new(x, z, 1.0));
+        }
+        let pl = sp.polyline_f32();
+        assert!(pl.len() > 200);
+        let c = Chunked::new(&pl);
+        let mut h = 7u32;
+        for _ in 0..20_000 {
+            h = mix(h, 1);
+            let (x, z) = (u01(h) * 800.0 - 400.0, u01(mix(h, 2)) * 700.0 - 350.0);
+            assert_eq!(c.nearest(x, z), nearest_on_polyline(&pl, x, z));
+            assert!(c.min_lb(x, z) <= nearest_on_polyline(&pl, x, z).unwrap().0 + 1e-9);
+        }
     }
 
     #[test]

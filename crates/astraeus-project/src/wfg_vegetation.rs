@@ -1,8 +1,14 @@
 //! `vegetation.scatter` v1 components and `mask.*` payloads (schema 1.2 §10.1).
 //! The component `params` is exactly the serde form of [`VegetationLayer`].
 
-use astraeus_core::Document;
+use std::collections::BTreeMap;
+
+use astraeus_core::spline::SampleF32;
+use astraeus_core::vegetation::place::{Chunked, PlaceCtx, VegSpline};
+use astraeus_core::vegetation::sample::Grid;
 use astraeus_core::vegetation::{self, VegetationLayer, valid_mask_payload};
+use astraeus_core::water::{self, Lake, Ocean, OceanCoverage};
+use astraeus_core::{Document, TerrainSpec};
 use serde_json::json;
 
 use crate::wfg::{AssetRef, Compatibility, Component, ExportCtx, ExtraPayload, Package, fingerprint_value};
@@ -135,6 +141,69 @@ pub fn read_masks(p: &Package) -> Vec<(String, Vec<u8>)> {
 }
 
 
+/// Placement inputs exactly as WorldForger will see them in the package: the composite heights,
+/// the resolved materials after the shoreline bake, `water.bodies`, filling rivers/streams, the
+/// enabled splines' f32 polylines and the masks. Owned, so a preview can stage on a worker thread.
+pub struct PlaceInputs {
+    pub spec: TerrainSpec,
+    pub heights: Vec<f32>,
+    pub materials: Vec<u8>,
+    pub bodies: Option<Vec<u8>>,
+    pub lakes: Vec<Lake>,
+    pub ocean: Option<(f32, bool)>,
+    pub rivers: Vec<Vec<SampleF32>>,
+    pub splines: Vec<VegSpline>,
+    pub masks: Vec<(String, Vec<u8>)>,
+}
+
+impl PlaceInputs {
+    /// `heights` = composite (relative to the datum), `materials` = resolved materials, full terrain.
+    pub fn from_doc(doc: &Document, heights: &[f32], materials: &[u8]) -> Self {
+        let spec = doc.spec;
+        let ocean = doc.water_level.map(|w| Ocean { surface: w, coverage: doc.ocean_coverage });
+        let mut lakes = doc.lakes.clone();
+        let mut mats = materials.to_vec();
+        let bodies = (lakes.iter().any(|l| l.enabled) || ocean.is_some_and(|o| o.coverage == OceanCoverage::Mask)).then(|| {
+            let (b, _) = water::bodies_raster(&spec, heights, ocean, &mut lakes);
+            water::bake_shorelines(&spec, heights, &b, &lakes, &mut mats);
+            b
+        });
+        let rivers = doc
+            .splines
+            .iter()
+            .filter(|s| s.enabled && s.kind.is_water() && s.metadata.get("fill_water").and_then(serde_json::Value::as_bool) != Some(false))
+            .map(|s| s.polyline_f32())
+            .collect();
+        Self {
+            spec,
+            heights: heights.to_vec(),
+            materials: mats,
+            bodies,
+            lakes,
+            ocean: ocean.map(|o| (o.surface, o.coverage == OceanCoverage::Mask)),
+            rivers,
+            splines: VegSpline::from_splines(&doc.splines),
+            masks: doc.veg_masks.iter().map(|(k, v)| (k.clone(), v.to_vec())).collect(),
+        }
+    }
+
+    /// Runs `f` with a placement context over these inputs.
+    pub fn with_ctx<R>(&self, f: impl FnOnce(&PlaceCtx) -> R) -> R {
+        let rivers: Vec<&[SampleF32]> = self.rivers.iter().map(Vec::as_slice).collect();
+        let chunked: Vec<Chunked> = self.rivers.iter().map(|r| Chunked::new(r)).collect();
+        // A river farther than its widest half-width cannot contribute (d > hw), so it is left out
+        // of the call; the result equals passing every river.
+        let wf = |x: f64, z: f64| {
+            let near: Vec<&[SampleF32]> = rivers.iter().zip(&chunked).filter(|(_, c)| c.min_lb(x, z) <= c.max_hw + 1e-6).map(|(r, _)| *r).collect();
+            water::column_surface_pl(&self.spec, self.bodies.as_deref(), self.ocean, &self.lakes, &near, x, z)
+        };
+        let has_water = self.ocean.is_some() || self.bodies.is_some() || !rivers.is_empty();
+        let masks: BTreeMap<String, &[u8]> = self.masks.iter().map(|(k, v)| (k.clone(), v.as_slice())).collect();
+        let ctx = PlaceCtx::new(Grid::new(&self.spec, &self.heights), &self.materials, masks, self.splines.clone(), has_water.then_some(&wf as _));
+        f(&ctx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +260,36 @@ mod tests {
         let plan = crate::wfg::plan(&d, "veg", &comp, &mats);
         assert_eq!(plan.manifest.components.iter().filter(|c| c["type"] == TYPE).count(), 3);
         assert!(plan.manifest.report.warnings.iter().any(|w| w.contains("cell_size")));
+    }
+
+    #[test]
+    fn culled_water_equals_full_rule() {
+        let mut d = doc();
+        d.water_level = Some(3.0);
+        let mut r = astraeus_core::Spline::new(1, astraeus_core::SplineKind::River, "r", astraeus_core::ControlPoint::new(-120.0, -90.0, 6.0));
+        r.points.push(astraeus_core::ControlPoint::new(0.0, 10.0, 5.0));
+        r.points.push(astraeus_core::ControlPoint::new(120.0, 80.0, 4.0));
+        r.width = 16.0;
+        d.splines.push(r);
+        let comp = d.composite();
+        let mut mats = vec![];
+        d.resolve_materials(&comp, d.spec.full_rect(), &mut mats);
+        let inp = PlaceInputs::from_doc(&d, comp.heights(), &mats);
+        let rivers: Vec<&[SampleF32]> = inp.rivers.iter().map(Vec::as_slice).collect();
+        assert_eq!(rivers.len(), 1);
+        let mut wet = 0;
+        inp.with_ctx(|c| {
+            let f = c.water.unwrap();
+            for j in 0..96 {
+                for i in 0..128 {
+                    let (x, z) = (-128.0 + i as f64 * 2.0 + 0.37, -96.0 + j as f64 * 2.0 + 0.11);
+                    let full = water::column_surface_pl(&inp.spec, inp.bodies.as_deref(), inp.ocean, &inp.lakes, &rivers, x, z);
+                    assert_eq!(f(x, z), full);
+                    wet += full.is_some_and(|w| w > 3.0) as usize;
+                }
+            }
+        });
+        assert!(wet > 100, "river channel not exercised");
     }
 
     #[test]

@@ -56,6 +56,55 @@ package when a package-wide limit is broken.
 | **1.2:** Roblox asset id | string matching `^[1-9][0-9]{0,15}$` |
 | **1.2:** `metadata` | ≤ 64 KiB of JSON per component |
 
+**Rulings (lead, QA baseline 2026-11-23; clarifications, both readers):**
+
+- The terrain limit is **per axis**: `world.samples[0] ≤ 4096` and `world.samples[1] ≤ 4096`
+  (and ≥ 2). A package breaking it is rejected before any payload is allocated.
+- **Duplicate component ids** or **duplicate payload ids** reject the package (malformed):
+  ids are the reimport keys (§6).
+- A raster payload whose dims are not `world.samples` (`terrain.*`, `water.bodies`, `mask.*`)
+  rejects the package (malformed).
+- An **id/uuid mismatch** (`spline:` + `params.spline.uuid`, `lake:` + `params.uuid`,
+  `object:` + `params.uuid`) rejects the package.
+- Every other per-component fault (too many points, a coordinate beyond ±1 000 000, a lake index
+  outside 1–254, a closed river or stream, a bad asset id, a path in `file_name`, an unknown point
+  `mode`/`tangent`) marks that component `invalid`: reported, preserved, not imported.
+- Names longer than 80 characters are cut to 80 and control characters become spaces; this is
+  not an error.
+
+### 1.1 Manifest structure (clarification)
+
+The manifest is one JSON object with these top-level keys (unknown keys are ignored by readers):
+
+| Key | Content |
+|---|---|
+| `format` | `"worldforger-world-package"` |
+| `schema` | `[major, minor]`, e.g. `[1, 2]` |
+| `project` | `{id (32 hex), name, export_revision (≥ 1), revision_parent (previous revision or null), exported_unix}` |
+| `generator` | `{name, version}` of the writer |
+| `world` | `{units: "studs", origin: [x, y, z], footprint: [w, l], samples: [columns, rows], sample_spacing, sample_convention, axes, elevation_range: [lo, hi]}` (§2) |
+| `roblox` | informational Roblox notes (voxel size, heightmap pixel size) |
+| `payloads` | array of payload entries (below) |
+| `capabilities` | array of `{type, version, count, required}`: one entry per component type present, `version` = highest version of that type in the package |
+| `components` | array of component objects (§4, §7–§11), kept as raw JSON by readers so unknown types survive |
+| `report` | writer's export summary `{native, converted, baked, reference_only, missing_assets, unsupported, warnings}` (arrays of strings, informational) |
+
+Payload entry: `{id, kind, encoding, dims: [columns, rows], offset, length, crc32, required, extra}`.
+`offset` is relative to the payload area (§1 header), `crc32` is the IEEE CRC-32 of the bytes.
+
+| Payload id | Kind | Encoding | Required | Written when |
+|---|---|---|---|---|
+| `terrain.height` | `terrain.heightfield` | f32 LE row-major, relative to `origin.y` | yes | always |
+| `terrain.materials` | `terrain.materials` | u8 row-major, index into `extra.palette` (Roblox `Enum.Material` names) | yes | always |
+| `terrain.height_base` | `terrain.heightfield` | as `terrain.height`; terrain before spline modifiers | no | the package has a spline (1.1+) |
+| `terrain.materials_base` | `terrain.materials` | as `terrain.materials` (own `extra.palette`); materials before spline materials (shorelines baked) | no | whenever `terrain.height_base` is (1.2) |
+| `water.bodies` | `water.bodies` | u8 row-major: 0 none, 1–254 lake index, 255 ocean | no | a lake exists or ocean coverage is `"mask"` (§8) |
+| `mask.<id>` | `mask.u8` | u8 row-major, value/255 | no | referenced by a vegetation layer (§10) |
+
+Readers use `terrain.materials_base` (falling back to `terrain.materials`) together with
+`terrain.height_base` for live or editable spline imports; a WorldForger bake then paints the
+spline materials on top.
+
 ## 2. Coordinates (exact, unchanged since 1.0; re-confirmed for 1.2)
 
 - **Axes:** studs; +Y up, +X = columns, +Z = rows, right-handed (Roblox world axes).
@@ -167,7 +216,14 @@ the Studio importer, read back the applied selection region, and record the shif
   - New `object.placement` v1 (§9). `geometry.mesh` v1 is still read and migrated.
   - New `vegetation.scatter` v1 and payloads `mask.<id>` (§10).
   - New `roblox.terrain_settings` v1: water appearance and grass decoration (§11).
+  - New optional payload `terrain.materials_base` (§1.1), written whenever `terrain.height_base` is.
   - All new components are `required: false`.
+  - *Clarification (Terrain Studio writer):* a spline is also bumped when its 1.2 polyline differs
+    from what a 1.1 reader draws from the same points (e.g. `tangent = "manual"` with both
+    handles next to an automatic point, which 1.1 draws as Catmull-Rom). Readers are unaffected.
+  - *Clarification:* `tangent` is written for every 1.2 point; points that are still 1.1 data
+    (from older projects or packages) are written **without** `tangent`, because "absent" is
+    the legacy rule of §5.1 and writing `"auto"` would change their geometry.
 - **Reading 1.0 packages:** readers migrate them. A v1 road or river becomes a
   common spline block:
   - `uuid` = the component id without its `spline:` prefix
@@ -263,7 +319,9 @@ Component envelope fields: `id` = `"spline:" + uuid`, `type`, `version`,
   (`project_id` = manifest project id, `source_revision` = the export revision that
   wrote it); `owner = "local"` for splines created in WorldForger (`project_id =
   "local"`, `source_revision = null`). Ownership is informational; the reimport
-  decision still comes from §6.
+  decision still comes from §6. *Clarification:* `source_revision` is the export revision that
+  last changed the spline's content (Terrain Studio keeps it per spline), so an unchanged spline
+  keeps its fingerprint across exports.
 - **Type meaning** (y = profile elevation interpolated along the curve, d =
   horizontal distance to the centreline, hw = width/2 at that point, e = edge width,
   dp = depth at that point, ht = height at that point):
@@ -397,7 +455,9 @@ along that segment, and the effect is applied once per spline.
   Only the writer computes it. Importers compare fingerprints only with
   fingerprints from the same writer, never with their own encoding.
 - **Local hash** (WorldForger's own, never compared with a fingerprint): FNV-1a 32
-  (§10.2 `strHash`) of a canonical text, as 8 lowercase hex characters.
+  (§10.2 `strHash`) of a canonical text, as 8 lowercase hex characters. *Ruling:* local hashes
+  are opaque strings compared only for equality; their length is not part of the contract
+  (a 16-hex spline hash and an 8-hex object hash are both fine).
   - Spline: `AstraeusSplines.hash` of the `Data` JSON (unchanged).
   - Object: text `string.format("%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%.4f,%.4f,%.4f", px, py, pz, rxDeg, ryDeg, rzDeg, sx, sy, sz)` of the
     instance pivot (YXZ degrees from `ToEulerAnglesYXZ`) and the `Scale` attribute.
@@ -500,6 +560,10 @@ is preserve. Vegetation cells have their own classification (§10.9).
   Terrain Studio writes `"mask"` with the ocean mask = flood fill from the footprint
   edge over samples with h < surface (4-neighbour), so inland pits below sea level
   stay dry.
+- *Clarification (Terrain Studio):* a lake is authored as a seed point and a surface; its
+  samples are the 4-connected samples with h < surface reachable from the seed (optionally
+  limited to a sample rectangle). `bounds` is the filled rectangle. New and migrated projects
+  default to ocean coverage `"mask"`.
 - **Lakes:** decision — one shared **index raster** plus one component per lake,
   because a raster is exact and O(1) per column in both apps, polygons need
   point-in-polygon edge rules, and one u8 raster costs less than a mask per lake.
@@ -578,7 +642,10 @@ every column where `W > S + 0.001`, at height W, using the same three sources.
 
 Envelope: `id = "object:" + uuid`, `type = "object.placement"`, `version = 1`,
 `required: false`, `name`, `transform = {position: [x, y, z] (world studs),
-rotation_deg: [rx, ry, rz] (degrees, applied in YXZ order), scale: [sx, sy, sz]}`,
+rotation_deg: [rx, ry, rz] (degrees, applied in YXZ order), scale: [sx, sy, sz]}`.
+*Ruling:* `transform.rotation_deg` is the canonical rotation field for both `object.placement`
+and `geometry.mesh` v1; readers accept a legacy `transform.rotation` only as a fallback.
+Further envelope fields:
 `assets: [{kind: "mesh|model|package", roblox_asset_id: "123…" | null,
 file_name: "rock.obj" | null}]`, `import: "create"`, `ownership: "package"`,
 `status: "native" | "missing_asset"`.

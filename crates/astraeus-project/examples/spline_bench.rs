@@ -45,14 +45,25 @@ fn main() {
     let t = Instant::now();
     let p = wfg::plan(&d, "bench", &comp, &m);
     let t_plan = t.elapsed();
+    // §8.2 water grid: ocean mask flood fill + every filling river/stream.
+    let t = Instant::now();
+    let ocean = astraeus_core::water::Ocean { surface: 45.0, coverage: astraeus_core::water::OceanCoverage::Mask };
+    let (bodies, _) = astraeus_core::water::bodies_raster(&spec, comp.heights(), Some(ocean), &mut []);
+    let rivers: Vec<_> = d.splines.iter().filter(|s| astraeus_core::water::fills_water(s)).map(|s| s.polyline_f32()).collect();
+    let refs: Vec<&[astraeus_core::spline::SampleF32]> = rivers.iter().map(|v| v.as_slice()).collect();
+    let grid = astraeus_core::water::surface_grid(&spec, Some(&bodies), Some((45.0, true)), &[], &refs);
+    let t_water = t.elapsed();
     println!(
-        "2048x1536, 6 splines x 12 points ({} samples): polylines {:?}; composite {:?} (layers only {:?}); materials {:?}; package plan {:?} ({} bytes)",
+        "2048x1536, {} splines x 12 points ({} samples): polylines {:?}; composite {:?} (layers only {:?}); materials {:?}; package plan {:?} ({} bytes); water grid {:?} ({} wet)",
+        d.splines.len(),
         n / (reps * 20) as usize,
         t_pl,
         t_comp,
         t_base,
         t_mat,
         t_plan,
-        p.estimated_bytes
+        p.estimated_bytes,
+        t_water,
+        grid.iter().filter(|w| !w.is_nan()).count()
     );
 }

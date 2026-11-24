@@ -93,7 +93,7 @@ for name, c in chunks:
     end = max(end, c["offset"] + c["length"])
 check("every raster chunk has the right length and CRC", good, f"{len(chunks)} rasters")
 check("blob ends exactly at the last chunk", end == len(blob))
-check("project keeps editable content", len(m["layers"]) >= 2 and len(m["splines"]) == 2 and len(m["material_rules"]) == 2,
+check("project keeps editable content", len(m["layers"]) >= 2 and len(m["splines"]) >= 2 and len(m["material_rules"]) == 2 and (pver < 5 or (m.get("lakes") and m.get("meshes"))),
       f"{len(m['layers'])} layers, {len(m['splines'])} splines, {len(m['material_rules'])} rules")
 print("ALL PASS" if ok else "FAILURES")
 sys.exit(0 if ok else 1)

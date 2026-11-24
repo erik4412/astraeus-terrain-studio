@@ -1,8 +1,9 @@
-# Astraeus Terrain Studio — editor 0.4
+# Astraeus Terrain Studio — editor 0.5
 
 Native Windows terrain editor for Roblox: multi-format heightmap import,
-layered nondestructive sculpting, masks, editable splines (road, path, river, ridge, valley, custom), Roblox
-material painting, procedural noise and erosion, supporting meshes, and three
+layered nondestructive sculpting, masks, editable splines (road, path, river, stream, ridge, valley, custom), water
+(ocean, lakes, waterfalls), Roblox object placement, vegetation layers, Roblox material painting, procedural noise and
+erosion, supporting meshes, and three
 exports: Roblox heightmap + colormap files, a single-file Worldforger world
 package (`.wfgworld`), and a generated Luau fallback module.
 Rust + wgpu + winit + egui (integrated through `eframe` 0.37, which shares one
@@ -26,7 +27,7 @@ winget install --id Rustlang.Rustup -e
 cargo build --release --locked
 ```
 
-Output: `target\release\astraeus-terrain-studio.exe` (the 0.4 build is copied to `dist\astraeus-terrain-studio-0.4.exe`).
+Output: `target\release\astraeus-terrain-studio.exe` (the 0.5 build is copied to `dist\astraeus-terrain-studio-0.5.exe` and `dist\astraeus-terrain-studio.exe`).
 
 ```powershell
 cargo test --workspace --release --locked
@@ -36,8 +37,10 @@ End-to-end demonstration in the real window (opens unfocused, ignores the
 keyboard, drives the editor with synthetic pointer input for ~25–35 s). It
 imports a 16-bit PNG through the import window, sculpts, cancels one import,
 imports an 8-bit map as a layer, saves/reopens, then writes the standard
-export, a `.wfgworld` package (revision 1: materials, water level, road, river, path, ridge, mesh; parsed
-back and validated), then edits the world (moves a road point, widens the river, deletes the ridge, adds a valley)
+export, adds schema 1.2 content (stream, custom modifier, valley, a road with a linear point and a shoulder,
+ocean mask, a lake with a shoreline, a waterfall, Roblox terrain settings, a Roblox-asset object, two vegetation
+layers), writes a `.wfgworld` 1.2 package (parsed back, validated, and checked by `tools\verify_package.py`
+without a console window), then edits the world (moves a road point, widens the river, deletes the ridge, adds a valley)
 and writes `demo-r2.wfgworld`, checking that only the edited components' fingerprints changed, and a Luau module:
 
 ```powershell
@@ -113,16 +116,25 @@ of input rate.
 - Masks: protection (painted or generated from height/slope), selection
   (rectangle with feather, brush, invert/all/none), per-layer masks.
   Generated masks combine by Replace / Add (max) / Subtract (min(old, 1−new)) / Intersect (min).
-- Splines (`docs/wfgworld-schema.md` §4-§5 is the contract): road and path grade the terrain to their
-  elevation profile; river carves a parabolic channel below the water surface and only lowers terrain
-  (never closed); ridge raises by Height; valley lowers by Depth; custom raises, lowers or flattens.
-  Curves are Catmull-Rom, or cubic Bezier where both facing handles exist; width can vary per point;
-  falloff is smooth or linear; an optional Roblox material is applied where distance <= half-width
-  (below painted overrides, above material rules). Click to place points (Enter or double-click
-  finishes, Esc cancels), click the curve to insert, drag or type coordinates, reverse, duplicate,
-  snap to terrain, make a river downhill. Warnings: steep grade, tight bend, uphill river,
-  self-crossing, points outside the terrain, voxel budget. Splines stay editable until baked
+- Splines (`docs/wfgworld-schema.md` §4-§5, schema 1.2, is the contract): road and path grade the terrain to their
+  elevation profile; river and stream carve a parabolic channel below the water surface and only lower terrain
+  (never closed; streams are narrow rivers with a bank); ridge raises by Height; valley lowers by Depth; custom
+  raises, lowers or flattens. Each point has a type (smooth, linear, corner) and a tangent (automatic, manual
+  handles; 1.1 points stay "legacy" and keep their 1.1 geometry exactly); smooth manual handles stay collinear.
+  Width, depth and height can vary per point; a shoulder (road, path) or bank (river, stream) widens the
+  full-strength zone and takes its own edge material; falloff is smooth or linear; the spline material is applied
+  where distance <= half-width (below painted overrides, above material rules). Click to place points (Enter or
+  double-click finishes, Esc cancels), click the curve to insert, drag or type coordinates, rename, reverse,
+  duplicate, snap to terrain, make downhill / correct downhill (minimum fall per point). Analysis: length, max and
+  mean grade, drop, tightest bend, steep grade, tight bend, uphill water, self-crossing, points outside the terrain,
+  voxel budget, and the component type/version it exports as. Splines stay editable (nondestructive) until baked
   into a layer.
+- Water (Water section): ocean level with coverage "connected to the edge" (flood fill, inland pits stay dry) or
+  the whole footprint; lakes defined by a seed and a surface (4-neighbour fill below the surface, optional sample
+  limit, shoreline material baked into the export, optional colour); waterfalls (metadata); Roblox water/grass
+  settings. The viewport water preview follows the §8.2 rule: water at W wherever W > terrain + 0.001.
+- Objects: OBJ meshes and Roblox-asset objects (asset id digit string, kind, layer, tags, pivot, collide/shadow,
+  placeholder size/colour); objects without a loaded mesh show their placeholder box.
 - Materials: painted override → first matching rule (elevation, slope, mask) → default.
   Colormap export uses the Roblox colour key from the official docs.
 
@@ -156,14 +168,17 @@ The export window has three targets:
 
 - **Standard files** — Roblox heightmap + colormap PNGs, metadata, import notes.
 - **Worldforger package** (`.wfgworld`) — one file: header, CRC-checked JSON
-  manifest (schema 1.1, reads 1.0: project ID, export revision, world dimensions, axes,
+  manifest (schema 1.2, reads 1.0–1.2: project ID, export revision, world dimensions, axes,
   origin, payload table, capabilities, typed components with stable IDs,
-  compatibility report) and payloads (f32 heights, u8 materials). Written
-  atomically and read back before replacing the target. Components: water
-  level (native), splines (road, path, river, ridge, valley, custom: baked into
-  `terrain.height` and kept as editable metadata with a stable id and a per-component
-  fingerprint), meshes (placement only — needs a Roblox asset ID), material rules. With
-  splines the optional payload `terrain.height_base` holds the terrain before splines.
+  compatibility report) and payloads (f32 heights, u8 materials; with splines `terrain.height_base` and
+  `terrain.materials_base`, the terrain and materials before splines; `water.bodies` for lakes and the ocean
+  mask; `mask.*` for vegetation). Written atomically and read back before replacing the target; refused while
+  the readiness preview lists blocking errors. Components: `water.level` (ocean, coverage), `water.lake`,
+  `water.waterfall`, splines (road, path, river, stream, ridge, valley, custom: baked into `terrain.height`
+  and kept as editable metadata with a stable id, ownership and a per-component fingerprint; written at
+  their 1.1 version unless they use 1.2 geometry), `object.placement` (asset id or placeholder),
+  `roblox.terrain_settings`, `vegetation.scatter`, material rules. The export window shows, per component,
+  what WorldForger does with it (native / converted / metadata only / unsupported).
 - **Generated Luau** — a module with chunked base64 data and one decoder
   (`describe()`, `decode()`, `apply({ confirm = true })`). For small worlds;
   Studio rejects `Script.Source` assignments of 200,000 characters or more, so
@@ -175,13 +190,16 @@ in the World Forger repository.
 
 ## Files
 
-- `.astraeus` container v4: manifest (layers, splines, rules, meshes, water
-  level, project ID, export revision, import provenance) + CRC-checked raster
-  chunks (constants stored compactly). v1-v3 files are read and migrated (old Road / River splines keep their numeric id as identity). Saves are validated before replacing
+- `.astraeus` container v5: manifest (layers, splines, rules, objects, water
+  level and coverage, lakes, waterfalls, Roblox settings, vegetation, project ID, export revision,
+  import provenance) + CRC-checked raster chunks (constants stored compactly). v1-v4 files are read and
+  migrated (old Road / River splines keep their numeric id as identity; v4 points stay 1.1 legacy points;
+  v4 objects take uuid = id). Saves are validated before replacing
   the previous file; autosave checkpoints go to `%LOCALAPPDATA%\Astraeus Terrain Studio\autosave`.
 - Export: `<name>.png` (16-bit gray), `<name>_colormap.png` (RGB, exact key colours),
   `<name>.png.json` (metadata v2), `<name>_IMPORT.txt` (Studio steps, region
-  Position/Size, caveats). Roblox absolute placement is not yet verified.
+  Position/Size, caveats, and the TEST-007 note: Studio's heightmap importer placed the terrain about one voxel
+  low in Y and Z, measured once and unverified, so request Position Y + 4 and Z + 4).
 - Meshes: Wavefront OBJ (v/f), references stored by path; missing files are reported.
 
 ## Crates
@@ -189,6 +207,6 @@ in the World Forger repository.
 | Crate | Responsibility |
 |---|---|
 | `astraeus-core` | Tiled copy-on-write rasters, document/layers/masks, brushes, strokes, splines, materials, noise, erosion, stamps, operations (AI-ready specs), entitlements, snapshot history |
-| `astraeus-project` | Project format v1–v3, heightmap decoders and import pipeline, Roblox export, Worldforger package, generated Luau, OBJ loader |
+| `astraeus-project` | Project format v1–v5, heightmap decoders and import pipeline, Roblox export, Worldforger package, generated Luau, OBJ loader |
 | `astraeus-render` | wgpu renderer (height/material/mask textures, inspection modes, overlays, water, meshes, reversed-Z), camera, picking |
 | `astraeus-app` | Window, workspace, tools, commands, jobs, autosave, dialogs, self-test |

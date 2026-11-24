@@ -10,8 +10,11 @@
 //! -> cancel a heightmap import -> import an 8-bit map as a layer -> undo
 //! everything / redo everything -> save, fail a save, reopen -> export standard
 //! everything / redo everything -> save, fail a save, reopen -> export standard
-//! files -> export a Worldforger package (revision 1: materials, water level, road, river,
-//! path, ridge, mesh) and parse/validate it -> edit (move a road point, change the river
+//! files -> add schema 1.2 content (stream, custom modifier, valley, a road with a linear point and
+//! a shoulder, ocean mask, one lake with a shoreline, a waterfall, Roblox terrain settings, a
+//! Roblox-asset object) -> export a Worldforger package (revision 1: terrain, materials, ocean,
+//! lake, road, path, river, stream, ridge, valley, custom modifier, objects), re-read it and run
+//! tools/verify_package.py on it (no console window) -> edit (move a road point, change the river
 //! width, delete the ridge, add a valley) and export revision 2, then check that only the
 //! edited components' fingerprints changed -> generated Luau.
 
@@ -114,6 +117,7 @@ fn steps() -> Vec<Step> {
         s("mesh drag", 40, stroke(MESH_DRAG, false, false)),
         s("import cancel", 900, Input::Idle),
         s("import layer", 900, Input::Idle),
+        s("water and objects (1.2)", 3, Input::Idle),
         s("undo and redo all", 3, Input::Idle),
         s("save and reopen", 3, Input::Idle),
         s("export", 3, Input::Idle),
@@ -570,6 +574,7 @@ impl Script {
                 app.selected_mesh = app.doc.meshes.first().map(|m| m.id);
                 app.run(tool(ToolId::Objects));
             }
+            "water and objects (1.2)" => self.add_schema_12_content(app),
             "undo and redo all" => {
                 let final_bits = bits(&app.comp);
                 let final_doc = app.doc.clone();
@@ -578,7 +583,7 @@ impl Script {
                     app.undo();
                     n += 1;
                 }
-                let back = bits(&app.comp) == self.initial && app.doc.splines.is_empty() && app.doc.layers.len() == 1 && app.doc.meshes.is_empty();
+                let back = bits(&app.comp) == self.initial && app.doc.splines.is_empty() && app.doc.layers.len() == 1 && app.doc.meshes.is_empty() && app.doc.lakes.is_empty() && app.doc.roblox_settings.is_none();
                 for _ in 0..n {
                     app.redo();
                 }
@@ -586,7 +591,10 @@ impl Script {
                     && app.doc.splines == final_doc.splines
                     && app.doc.material_paint.to_vec() == final_doc.material_paint.to_vec()
                     && app.doc.protect.to_vec() == final_doc.protect.to_vec()
-                    && app.doc.meshes == final_doc.meshes;
+                    && app.doc.meshes == final_doc.meshes
+                    && app.doc.lakes == final_doc.lakes
+                    && app.doc.waterfalls == final_doc.waterfalls
+                    && app.doc.roblox_settings == final_doc.roblox_settings;
                 self.check(format!("undo {n} steps restores the start exactly"), back, "");
                 self.check(format!("redo {n} steps restores the result exactly"), fwd, "");
             }
@@ -607,10 +615,14 @@ impl Script {
                             && d.protect.to_vec() == app.doc.protect.to_vec()
                             && d.material_paint.to_vec() == app.doc.material_paint.to_vec()
                             && d.material_rules == app.doc.material_rules
-                            && d.meshes == app.doc.meshes;
+                            && d.meshes == app.doc.meshes
+                            && d.lakes == app.doc.lakes
+                            && d.waterfalls == app.doc.waterfalls
+                            && d.ocean_coverage == app.doc.ocean_coverage
+                            && d.roblox_settings == app.doc.roblox_settings;
                         let prov = d.imports == app.doc.imports && d.imports.len() == 2 && d.project_id == app.doc.project_id;
                         self.check("reopen preserves import provenance (2 records) and project ID", prov, format!("{} records", d.imports.len()));
-                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 4 && same, format!("{saved:?}"));
+                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 5 && same, format!("{saved:?}"));
                         app.replace_document(d, Some(p), v);
                         let again = bits(&app.comp) == bits(&c);
                         self.check("reopened project evaluates identically in the editor", again, "");
@@ -635,6 +647,11 @@ impl Script {
             "export package" => {
                 use astraeus_project::wfg;
                 let mats = app.resolved_materials();
+                // [wave2:B] begin
+                if app.doc.vegetation.len() < 2 {
+                    crate::vegetation_ui::add_self_test_layers(&mut app.doc);
+                }
+                // [wave2:B] end
                 let t0 = std::time::Instant::now();
                 let plan = wfg::plan(&app.doc, "Self-test world", &app.comp, &mats);
                 let p = self.dir.join("demo.wfgworld");
@@ -653,12 +670,22 @@ impl Script {
                     Ok(pkg) => {
                         let h = wfg::heights(&pkg).unwrap_or_default();
                         let same_h = h.len() == app.comp.heights().len() && h.iter().zip(app.comp.heights()).all(|(a, b)| a.to_bits() == b.to_bits());
-                        let same_m = wfg::materials(&pkg) == Some(&mats[..]);
+                        // Lake shorelines are baked into the exported materials (§8.1).
+                        let mut expect_m = mats.clone();
+                        {
+                            use astraeus_core::water;
+                            let d = &app.doc;
+                            let mut lakes = d.lakes.clone();
+                            let ocean = d.water_level.map(|w| water::Ocean { surface: w, coverage: d.ocean_coverage });
+                            let (b, _) = water::bodies_raster(&d.spec, app.comp.heights(), ocean, &mut lakes);
+                            water::bake_shorelines(&d.spec, app.comp.heights(), &b, &lakes, &mut expect_m);
+                        }
+                        let same_m = wfg::materials(&pkg) == Some(&expect_m[..]) && expect_m != mats;
                         let id = pkg.manifest.project.get("id").and_then(|v| v.as_str()) == Some(app.doc.project_id.as_str());
                         let rev = pkg.manifest.project.get("export_revision").and_then(|v| v.as_u64()) == Some(rev0 + 1);
                         let s = app.doc.spec;
                         let world = pkg.manifest.world.samples == [s.columns, s.rows] && pkg.manifest.world.origin == s.origin;
-                        self.check("package parses; heights bit-exact, materials equal", same_h && same_m, format!("{} bytes in {ms:.0} ms", bytes.len()));
+                        self.check("package parses; heights bit-exact, materials equal (plus the baked shoreline)", same_h && same_m, format!("{} bytes in {ms:.0} ms", bytes.len()));
                         self.check("package manifest: project ID, revision, samples and origin", id && rev && world, format!("{} components", pkg.manifest.components.len()));
                         let fp_ok = pkg.manifest.components.iter().all(|c| wfg::fingerprint_value(c) == c["fingerprint"].as_str().unwrap_or(""));
                         let parsed = wfg::splines(&pkg);
@@ -667,8 +694,11 @@ impl Script {
                             && app.doc.splines.iter().all(|d| parsed.iter().flatten().any(|s| s.uuid == d.uuid && s.kind == d.kind && s.points.len() == d.points.len()));
                         let base = wfg::height_base(&pkg);
                         let base_ok = base.as_ref().is_some_and(|b| b.len() == h.len() && b.iter().zip(&h).any(|(a, c)| a != c));
-                        let schema = pkg.manifest.schema == [1, 1] && pkg.manifest.project["revision_parent"].is_null();
-                        self.check("package 1.1: schema, fingerprints recompute, spline blocks parse, height_base differs from height", schema && fp_ok && blocks && base_ok, format!("{} spline components; schema {schema}, fingerprints {fp_ok}, blocks {blocks}, height_base {base_ok}", parsed.len()));
+                        let schema = pkg.manifest.schema == [1, 2] && pkg.manifest.project["revision_parent"].is_null();
+                        self.check("package 1.2: schema, fingerprints recompute, spline blocks parse, height_base differs from height", schema && fp_ok && blocks && base_ok, format!("{} spline components; schema {schema}, fingerprints {fp_ok}, blocks {blocks}, height_base {base_ok}", parsed.len()));
+                        self.check_schema_12(app, &pkg, &mats);
+                        let veg = astraeus_project::wfg_vegetation::read_components(&pkg).iter().filter(|r| r.is_ok()).count();
+                        self.check("package carries vegetation layers", veg >= 2, format!("{veg} vegetation.scatter layers"));
                     }
                     Err(e) => self.check("package parses", false, e.to_string()),
                 }
@@ -676,6 +706,7 @@ impl Script {
                 let n = bad.len();
                 bad[n - 5] ^= 0x40;
                 self.check("corrupted package byte is rejected by checksum", wfg::read(&bad).is_err(), "");
+                self.run_verifier(&p);
                 self.check("truncated package is rejected", wfg::read(&bytes[..n - 1]).is_err(), "");
             }
             "revision 2 package" => self.revision_two(app),
@@ -694,6 +725,112 @@ impl Script {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Schema 1.2 content: a stream, a custom modifier, a valley, a road with a linear point and a
+    /// shoulder, ocean mask coverage, one lake, a waterfall, Roblox terrain settings, an object.
+    fn add_schema_12_content(&mut self, app: &mut EditorApp) {
+        use astraeus_core::spline::{PointMode, Spline};
+        use astraeus_core::water::{Lake, OceanCoverage, RobloxSettings, Waterfall};
+        use astraeus_core::{ControlPoint, MeshObject};
+        let sc = self.scale;
+        let g = |app: &EditorApp, x: f32, z: f32| app.comp.surface_height(x * sc, z * sc).unwrap_or(0.0);
+        let stream_pts: Vec<ControlPoint> = [(600.0, -300.0), (780.0, -170.0), (950.0, -60.0)].iter().map(|&(x, z)| ControlPoint::new(x * sc, z * sc, g(app, x, z) - 0.5)).collect();
+        let custom: Vec<ControlPoint> = [(-950.0, -100.0), (-750.0, -40.0)].iter().map(|&(x, z)| ControlPoint::new(x * sc, z * sc, g(app, x, z))).collect();
+        let valley: Vec<ControlPoint> = [(650.0, 560.0), (950.0, 650.0)].iter().map(|&(x, z)| ControlPoint::new(x * sc, z * sc, g(app, x, z))).collect();
+        let (lx, lz) = (-800.0 * sc, 650.0 * sc);
+        let lake_surface = g(app, -800.0, 650.0) + 4.0;
+        let fall_y = g(app, 780.0, -170.0);
+        app.edit("Add schema 1.2 content", |d| {
+            let s = d.spec;
+            let id = d.alloc_id();
+            let mut st = Spline::new(id, SplineKind::Stream, "Stream 1", stream_pts[0]);
+            st.points = stream_pts;
+            st.make_downhill();
+            st.material = Some(Material::Mud);
+            st.edge_material = Some(Material::Sand);
+            d.splines.push(st);
+            let id = d.alloc_id();
+            let mut c = Spline::new(id, SplineKind::Custom, "Custom 1", custom[0]);
+            c.points = custom;
+            c.settings.mode = astraeus_core::spline::SplineMode::Raise;
+            c.height = 6.0;
+            d.splines.push(c);
+            let id = d.alloc_id();
+            let mut v = Spline::new(id, SplineKind::Valley, "Valley 0", valley[0]);
+            v.points = valley;
+            v.points[1].depth = Some(4.0);
+            d.splines.push(v);
+            if let Some(r) = d.splines.iter_mut().find(|s| s.kind == SplineKind::Road) {
+                r.points[1].mode = PointMode::Linear;
+                r.edge = 3.0;
+                r.edge_material = Some(Material::Ground);
+            }
+            d.ocean_coverage = OceanCoverage::Mask;
+            let id = d.alloc_id();
+            let mut lake = Lake::new(id, "Lake 1", [lx, lz], lake_surface);
+            let (ci, cj) = (((lx - s.origin[0]) / s.spacing) as u32, ((lz - s.origin[2]) / s.spacing) as u32);
+            lake.limit = Some([ci.saturating_sub(16), cj.saturating_sub(16), (ci + 16).min(s.columns - 1), (cj + 16).min(s.rows - 1)]);
+            d.lakes.push(lake);
+            let id = d.alloc_id();
+            d.waterfalls.push(Waterfall { id, uuid: astraeus_core::spline::new_uuid(), name: "Falls 1".into(), position: [780.0 * sc, fall_y + 6.0, -170.0 * sc], top: fall_y + 6.0, bottom: fall_y, width: 6.0, spline: None, metadata: Default::default() });
+            d.roblox_settings = Some(RobloxSettings::default());
+            let id = d.alloc_id();
+            let mut o = MeshObject::new(id, "Crate", "", [100.0 * sc, 40.0, -50.0 * sc]);
+            o.roblox_asset_id = Some("1234567890".into());
+            o.layer = "props".into();
+            o.pivot = astraeus_core::objects::Pivot::Bottom;
+            o.rotation_deg = [0.0, 30.0, 0.0];
+            d.meshes.push(o);
+        });
+        let n = crate::water_ui::water_mesh(app).len();
+        let lake = app.water_stats.lake_samples.first().map_or(0, |x| x.1);
+        self.check("water preview: ocean mask, lake and river channels drawn where W > S", n > 0 && lake > 0, format!("{} triangles, lake {lake} samples, {} wet columns", n / 3, app.water_stats.wet_columns));
+        let road_v = app.doc.splines.iter().find(|s| s.kind == SplineKind::Road).map(|s| s.component_version());
+        self.check("road with a linear point and a shoulder is written at path.road v3", road_v == Some(("path.road", 3)), format!("{road_v:?}"));
+    }
+
+    /// Schema 1.2 package contents: every required component type, lake raster, materials_base, no invalid component.
+    fn check_schema_12(&mut self, app: &EditorApp, pkg: &astraeus_project::wfg::Package, mats: &[u8]) {
+        use astraeus_project::wfg;
+        let types: std::collections::BTreeSet<&str> = pkg.known.iter().map(|c| c.type_.as_str()).collect();
+        let want = ["water.level", "water.lake", "water.waterfall", "path.road", "path.trail", "water.river", "water.stream", "terrain.ridge", "terrain.valley", "terrain.modifier", "object.placement", "roblox.terrain_settings", "terrain.material_rules"];
+        let missing: Vec<&str> = want.iter().copied().filter(|t| !types.contains(t)).collect();
+        self.check("package 1.2 holds terrain, materials, ocean, lake, waterfall, every spline kind, objects and Roblox settings", missing.is_empty() && pkg.invalid.is_empty(), format!("missing {missing:?}; invalid {:?}", pkg.invalid.iter().map(|i| (&i.id, &i.reason)).collect::<Vec<_>>()));
+        let lakes: Vec<_> = wfg::lakes(pkg).into_iter().flatten().collect();
+        let bodies = wfg::bodies(pkg);
+        let lake_ok = lakes.len() == 1 && bodies.is_some_and(|b| b.contains(&lakes[0].index)) && wfg::ocean(pkg).is_some_and(|o| o.1);
+        self.check("water.bodies holds the lake index and ocean coverage is the mask", lake_ok, format!("{} lake(s)", lakes.len()));
+        let mb = pkg.payload("terrain.materials_base");
+        let shore = app.doc.lakes.first().and_then(|l| l.shoreline.material).map(|m| m.index());
+        let baked = wfg::materials(pkg).zip(shore).is_some_and(|(m, s)| m.iter().filter(|x| **x == s).count() >= mats.iter().filter(|x| **x == s).count());
+        self.check("terrain.materials_base written with height_base; shoreline baked into terrain.materials", mb.is_some_and(|b| b.len() == mats.len()) && baked, "");
+        let objs = wfg::objects(pkg);
+        let crate_ok = objs.iter().any(|(id, o)| id.starts_with("object:") && o.as_ref().is_ok_and(|o| o.roblox_asset_id.as_deref() == Some("1234567890") && o.rotation_deg == [0.0, 30.0, 0.0]));
+        self.check("objects exported as object.placement with asset id and YXZ rotation_deg; missing OBJ is a placeholder", crate_ok && objs.len() == app.doc.meshes.len(), format!("{} objects", objs.len()));
+        let rows = wfg::readiness(&wfg::plan(&app.doc, "Self-test world", &app.comp, mats));
+        let meta = rows.iter().filter(|r| r.outcome == wfg::Outcome::MetadataOnly).count();
+        self.check("readiness preview lists every component (waterfall and material rules metadata only)", rows.len() == pkg.manifest.components.len() && meta >= 2, format!("{} rows, {meta} metadata only", rows.len()));
+    }
+
+    /// Runs tools/verify_package.py (independent Python reader) on the package, without a console window.
+    fn run_verifier(&mut self, pkg: &std::path::Path) {
+        let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/verify_package.py");
+        let mut cmd = std::process::Command::new("python");
+        cmd.arg("-I").arg(&tool).arg(pkg).arg(self.dir.join("composite.f32"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: never show or focus a console
+        }
+        match cmd.output() {
+            Ok(o) => {
+                let out = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").chars().take(200).collect::<String>();
+                let err = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("").to_string();
+                self.check("tools/verify_package.py accepts the 1.2 package (independent reader)", o.status.success(), if o.status.success() { out } else { format!("{out} {err}") });
+            }
+            Err(e) => self.check("tools/verify_package.py accepts the 1.2 package (independent reader)", false, format!("python not runnable: {e}")),
         }
     }
 

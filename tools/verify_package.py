@@ -139,6 +139,23 @@ assert 32 + mlen <= len(data), "manifest truncated"
 manifest_bytes = data[32:32 + mlen]
 assert zlib.crc32(manifest_bytes) == mcrc, "manifest CRC"
 m = json.loads(manifest_bytes)
+
+
+def depth(v):
+    """Nesting depth without recursion (readers reject deeper than 128, like serde_json)."""
+    best, stack = 0, [(v, 1)]
+    while stack:
+        x, d = stack.pop()
+        best = max(best, d)
+        if isinstance(x, dict):
+            stack.extend((y, d + 1) for y in x.values())
+        elif isinstance(x, list):
+            stack.extend((y, d + 1) for y in x)
+    return best
+
+
+if depth(m) > 128:
+    fail("manifest JSON nests deeper than 128 levels")
 assert m["format"] == "worldforger-world-package" and m["schema"][0] == 1, (m["format"], m["schema"])
 minor = m["schema"][1]
 assert minor in (0, 1, 2), "unsupported schema minor %s" % minor
@@ -266,6 +283,9 @@ if minor >= 2:
                     fail("%s: file_name must be a file name only" % c["id"])
             if (c["status"] == "native") != any(a.get("roblox_asset_id") for a in c["assets"]):
                 fail("%s: status native iff an asset id exists" % c["id"])
+        elif c["type"] == "vegetation.scatter":
+            if c["params"].get("cell_size") != 64:
+                fail("%s: cell_size %r; must be 64 (section 10.1)" % (c["id"], c["params"].get("cell_size")))
         elif c["type"] == "roblox.terrain_settings":
             q = c["params"]
             if not (len(q["water"]["color"]) == 3 and isinstance(q["grass"]["decoration"], bool)):

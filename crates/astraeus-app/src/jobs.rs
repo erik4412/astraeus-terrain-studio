@@ -34,7 +34,7 @@ pub enum Outcome {
     ImportFile { mode: ImportMode, path: Option<PathBuf> },
     ImportDecoded { result: Result<std::sync::Arc<SourceImage>, String> },
     ImportDone { mode: ImportMode, content: LayerContent, name: String, result: Result<(ImportResult, String), String> },
-    PackageWritten { path: PathBuf, result: Result<u64, String> },
+    PackageWritten { path: PathBuf, result: Result<u64, String>, plan: std::sync::Arc<astraeus_project::wfg::PackagePlan> },
     LuauWritten { path: PathBuf, result: Result<u64, String> },
     Cancelled,
 }

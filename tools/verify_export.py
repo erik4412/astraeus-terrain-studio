@@ -1,7 +1,7 @@
 """Independent check of Astraeus exports and project files (no Astraeus code is used).
 
 Usage: python -I tools/verify_export.py <self-test dir>
-Decodes PNGs with Pillow/NumPy, parses the .astraeus v2 container by hand, and
+Decodes PNGs with Pillow/NumPy, parses the .astraeus container (v4 or v5) by hand, and
 checks dimensions, bit depth, orientation (fixture corners), every elevation,
 colormap colours against Roblox's documented key, and container integrity.
 """
@@ -41,7 +41,7 @@ for name, v, e in [("top-left (minX,minZ)", px[0, 0], 10), ("top-right (maxX,min
 meta = json.loads((d / "fixture.png.json").read_text())
 check("metadata v2 states orientation, range and verification status",
       meta["format_version"] == 2 and "min Z" in meta["image"]["row_order"] and meta["elevation"]["max_height_studs"] == 200
-      and "UNVERIFIED" in meta["roblox"]["status"])
+      and "unverified" in meta["roblox"]["status"].lower())
 
 # 2. Demo heightmap vs the editor's composite.
 meta = json.loads((d / "demo.png.json").read_text())
@@ -71,7 +71,8 @@ check("import instructions give Position, Size and caveats", "Position" in txt a
 
 # 4. Project container v2 integrity.
 raw = (d / "demo.astraeus").read_bytes()
-check("project magic and version 3", raw[:16] == b"ASTRAEUS-PROJECT" and struct.unpack_from("<I", raw, 16)[0] == 3)
+pver = struct.unpack_from("<I", raw, 16)[0]
+check("project magic and version 4 or 5", raw[:16] == b"ASTRAEUS-PROJECT" and pver in (4, 5), f"version {pver}")
 mlen = struct.unpack_from("<I", raw, 20)[0]
 man = raw[24:24 + mlen]
 check("manifest CRC", zlib.crc32(man) == struct.unpack_from("<I", raw, 24 + mlen)[0])
@@ -79,6 +80,7 @@ m = json.loads(man)
 blob = raw[28 + mlen:]
 chunks = [("base", m["base"]), ("protect", m["protect"]), ("selection", m["selection"]), ("materials", m["material_paint"])]
 chunks += [(f"layer {l['name']}", l["delta"]) for l in m["layers"]] + [(f"mask {l['name']}", l["mask"]) for l in m["layers"] if l["mask"]]
+chunks += [(f"vegetation mask {k}", c) for k, c in m.get("veg_masks", {}).items()]
 n = m["terrain"]["columns"] * m["terrain"]["rows"]
 end = 0
 good = True

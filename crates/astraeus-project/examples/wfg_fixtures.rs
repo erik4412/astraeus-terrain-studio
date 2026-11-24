@@ -6,11 +6,17 @@
 //! Components: water level 25, one road, one mesh. Variants: valid, unknown optional, unknown
 //! required, corrupt payload.
 //!
+//! `asym` (schema 1.2 §2.2, QA TEST-020 / TEST-007b): 40 × 24 samples at 4 studs, origin
+//! (−80, 10, −48), base height 8; 3 × 3 corner blocks at 4 / 12 / 20 / 28 studs (min-X/min-Z,
+//! max-X/min-Z, min-X/max-Z, max-X/max-Z); a one-sample pillar of 40 at sample (2, 5) and a 2 × 1
+//! marker of 24 at samples (35–36, 20); quadrant materials Grass / Sand / Rock / Snow in the same
+//! corner order. Also written as `asym_heightmap.png` + `_IMPORT.txt` for the Studio importer.
+//!
 //! Usage: cargo run -p astraeus-project --example wfg_fixtures -- <dir>
 
 use astraeus_core::heightfield::asymmetric_fixture;
 use astraeus_core::spline::{ControlPoint, Spline, SplineKind};
-use astraeus_core::{Document, Material, MeshObject, TerrainSpec};
+use astraeus_core::{Document, Heightfield, Material, MeshObject, TerrainSpec};
 use astraeus_project::{luau, wfg};
 
 fn main() {
@@ -93,8 +99,50 @@ fn main() {
     if let Some(b) = &tp.height_base {
         bytes.extend_from_slice(b);
     }
+    for e in &tp.extra {
+        bytes.extend_from_slice(&e.bytes);
+    }
     assert!(wfg::read(&bytes).is_ok());
     write("tiny_valid", bytes);
+    // Asymmetric fixture (§2.2).
+    let (c, r) = (40u32, 24u32);
+    let mut aspec = TerrainSpec::from_footprint(160.0, 96.0, 4.0).unwrap();
+    aspec.origin = [-80.0, 10.0, -48.0];
+    let mut h = vec![8.0f32; (c * r) as usize];
+    let corners = [(0u32, 0u32, 4.0f32), (c - 3, 0, 12.0), (0, r - 3, 20.0), (c - 3, r - 3, 28.0)];
+    for (i0, j0, v) in corners {
+        for j in j0..j0 + 3 {
+            for i in i0..i0 + 3 {
+                h[(j * c + i) as usize] = v;
+            }
+        }
+    }
+    h[(5 * c + 2) as usize] = 40.0;
+    h[(20 * c + 35) as usize] = 24.0;
+    h[(20 * c + 36) as usize] = 24.0;
+    let mut a = Document::from_base(&Heightfield::from_raw(aspec, h).unwrap());
+    a.project_id = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5".into();
+    let am: Vec<u8> = (0..r)
+        .flat_map(|j| {
+            (0..c).map(move |i| match (i < c / 2, j < r / 2) {
+                (true, true) => Material::Grass.index(),
+                (false, true) => Material::Sand.index(),
+                (true, false) => Material::Rock.index(),
+                (false, false) => Material::Snow.index(),
+            })
+        })
+        .collect();
+    let acomp = a.composite();
+    let ap = wfg::plan(&a, "Asymmetric fixture", &acomp, &am);
+    let abytes = wfg::encode(&ap);
+    let back = wfg::read(&abytes).unwrap();
+    assert_eq!(wfg::heights(&back).unwrap()[(5 * c + 2) as usize], 40.0);
+    write("asym", abytes);
+    let settings = astraeus_project::ExportSettings { min_height: 0.0, max_height: 64.0, ..astraeus_project::ExportSettings::from_data(&acomp) };
+    let img = astraeus_project::export::prepare(&acomp, &am, &settings).unwrap();
+    let ctx = astraeus_project::ExportContext { terrain: aspec, water_level: None, layers: 1, splines: 0, meshes: 0 };
+    astraeus_project::export::write_export(&dir.join("asym_heightmap.png"), &img, &settings, &ctx).unwrap();
+    println!("asym: heightmap, colormap and instructions written");
     let g = luau::generate(&d.project_id, 1, "Fixture world", &comp, &mats, d.water_level).unwrap();
     std::fs::write(dir.join("fixture_module.lua"), &g.source).unwrap();
     println!("luau: {} bytes", g.source.len());

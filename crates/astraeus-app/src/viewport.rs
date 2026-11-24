@@ -290,7 +290,7 @@ fn begin(app: &mut EditorApp, at: [f32; 2], shift: bool, ctrl: bool, now: f64) {
                 if app.placing == Some(s.id) {
                     // Rivers keep flowing downhill by default: never place a new point above the previous one.
                     let cp = match (kind, s.points.last()) {
-                        (SplineKind::River, Some(last)) => ControlPoint { y: cp.y.min(last.y), ..cp },
+                        (SplineKind::River | SplineKind::Stream, Some(last)) => ControlPoint { y: cp.y.min(last.y), ..cp },
                         _ => cp,
                     };
                     app.edit(&format!("Add {} point", kind.slug()), |d| {
@@ -612,7 +612,7 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ppp = ctx.pixels_per_point();
     let px = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
     let brush = brush_visual(app, &pf);
-    let (lines, tris) = overlay_geometry(app);
+    let (lines, mut tris) = overlay_geometry(app);
     let palette: Vec<[f32; 3]> = astraeus_core::Material::ALL
         .iter()
         .map(|m| {
@@ -629,7 +629,11 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
         .collect();
     let instances: Vec<MeshInstance> = meshes.iter().map(|(k, m, c)| MeshInstance { key: k, model: *m, color: *c }).collect();
     let range = (app.bounds.lo, app.bounds.hi.max(app.bounds.lo + 1.0));
-    let water = app.doc.water_level.map(|w| w + app.doc.spec.origin[1]);
+    // Roblox water preview (§8.2) replaces the flat water plane: ocean, lakes and river channels.
+    if app.view.water {
+        tris.extend_from_slice(crate::water_ui::water_mesh(app));
+    }
+    let water: Option<f32> = None;
     // [wave2:B] begin
     crate::vegetation_ui::prepare(app);
     // [wave2:B] end
@@ -723,7 +727,7 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
     let s = app.doc.spec;
     let oy = s.origin[1];
     let mut lines = Vec::new();
-    let mut tris = Vec::new();
+    let tris = Vec::new();
     let surf = |x: f32, z: f32| app.comp_height_world(x, z).unwrap_or(oy);
     // Terrain boundary: edge profile plus footprint at the datum.
     let dim = [0.55, 0.58, 0.64, 0.55];
@@ -767,6 +771,7 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
         push_line(&mut lines, Vec3::new(-l, oy, 0.0), Vec3::new(l, oy, 0.0), [0.85, 0.30, 0.28, 0.55]);
         push_line(&mut lines, Vec3::new(0.0, oy, -l), Vec3::new(0.0, oy, l), [0.30, 0.50, 0.90, 0.55]);
     }
+    crate::objects_ui::placeholder_lines(app, &mut lines);
     // Splines.
     for sp in &app.doc.splines {
         let Some((_, pl)) = app.polylines.iter().find(|(id, _)| *id == sp.id) else { continue };
@@ -800,13 +805,6 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
                 for sg in [1.0f32, -1.0] {
                     let (pa, pb) = (a + side_a * sg, b + side_b * sg);
                     push_line(&mut lines, Vec3::new(pa.x, surf(pa.x, pa.z), pa.z), Vec3::new(pb.x, surf(pb.x, pb.z), pb.z), e);
-                }
-            }
-            if sp.kind == SplineKind::River && app.view.water && sp.enabled {
-                let wc = [0.08, 0.35, 0.55, 0.55];
-                let (a1, a2, b1, b2) = (a + side_a, a - side_a, b + side_b, b - side_b);
-                for p in [a1, a2, b1, a2, b2, b1] {
-                    tris.push(ColorVertex { pos: p.into(), color: wc });
                 }
             }
         }

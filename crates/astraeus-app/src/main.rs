@@ -9,7 +9,9 @@ mod jobs;
 mod panels;
 mod script;
 mod settings;
+mod objects_ui;
 mod spline_ui;
+mod water_ui;
 // [wave2:B] begin
 mod vegetation_ui;
 // [wave2:B] end

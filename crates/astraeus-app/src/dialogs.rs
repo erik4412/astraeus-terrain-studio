@@ -370,7 +370,7 @@ fn export_dialog(app: &mut EditorApp, ctx: &egui::Context) {
                             ui.label(RichText::new("Studio maps 1 pixel to 4 studs; native export at another spacing will be rescaled in Studio.").small().color(theme::WARN));
                         }
                         if !app.doc.meshes.is_empty() {
-                            ui.label(RichText::new(format!("{} supporting mesh(es) are not part of the export.", app.doc.meshes.len())).small().color(theme::TEXT_DIM));
+                            ui.label(RichText::new(format!("{} object(s) are not part of the heightmap export (use the Worldforger package).", app.doc.meshes.len())).small().color(theme::TEXT_DIM));
                         }
                     }
                     Err(e) => {
@@ -446,9 +446,31 @@ fn export_dialog(app: &mut EditorApp, ctx: &egui::Context) {
                         }
                     }
                 });
+                ui.add_space(4.0);
+                ui.label(RichText::new("WorldForger readiness (schema 1.2)").strong());
+                let rows = astraeus_project::wfg::readiness(&plan);
+                egui::ScrollArea::vertical().id_salt("readiness").max_height(200.0).show(ui, |ui| {
+                    egui::Grid::new("readiness_grid").num_columns(3).striped(true).spacing([8.0, 2.0]).show(ui, |ui| {
+                        for r in &rows {
+                            ui.label(RichText::new(&r.name).small());
+                            let c = match r.outcome {
+                                astraeus_project::wfg::Outcome::Native => theme::ACCENT,
+                                astraeus_project::wfg::Outcome::Converted => theme::TEXT,
+                                astraeus_project::wfg::Outcome::MetadataOnly => theme::TEXT_DIM,
+                                astraeus_project::wfg::Outcome::Unsupported => theme::WARN,
+                            };
+                            ui.label(RichText::new(format!("{} v{} · {}", r.type_, r.version, r.outcome.label())).small().color(c));
+                            ui.label(RichText::new(&r.detail).small().color(theme::TEXT_DIM));
+                            ui.end_row();
+                        }
+                    });
+                });
+                for b in &plan.blocking {
+                    ui.label(RichText::new(format!("Blocking: {b}")).color(theme::WARN));
+                }
                 ui.label(RichText::new("Written to a temporary file, verified, then renamed; Cancel leaves no partial package. Worldforger import status: see the plugin's own preview.").small().color(theme::TEXT_DIM));
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Export package…")).clicked() {
+                    if ui.add_enabled(!busy && plan.blocking.is_empty(), egui::Button::new("Export package…")).on_disabled_hover_text("Fix the blocking errors listed above first").clicked() {
                         do_package = Some(plan.clone());
                     }
                     if ui.button("Close").clicked() {

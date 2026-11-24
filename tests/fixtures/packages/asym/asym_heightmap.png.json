@@ -1,0 +1,99 @@
+{
+  "format": "astraeus-roblox-export",
+  "format_version": 2,
+  "generator": "Astraeus Terrain Studio 0.5.0",
+  "image": {
+    "colormap": "asym_heightmap_colormap.png",
+    "colormap_format": "PNG RGB 8-bit, exact Roblox colour key, no anti-aliasing",
+    "column_order": "column 0 = min X edge; columns advance toward +X",
+    "height_px": 24,
+    "heightmap": "asym_heightmap.png",
+    "heightmap_format": "PNG grayscale 16-bit",
+    "resolution": "RobloxFourStuds",
+    "row_order": "row 0 = min Z (north, -Z) edge; rows advance toward +Z",
+    "width_px": 40
+  },
+  "terrain": {
+    "axes": [
+      "+X = image right",
+      "+Z = image down",
+      "+Y = up (brighter = higher)"
+    ],
+    "footprint_studs": [
+      160.0,
+      96.0
+    ],
+    "origin_studs": [
+      -80.0,
+      10.0,
+      -48.0
+    ],
+    "sample_convention": "cell-centre: pixel (c, r) covers [origin + c·spp, origin + (c+1)·spp) in X and the same for r in Z",
+    "source_samples": [
+      40,
+      24
+    ],
+    "source_spacing_studs": 4.0,
+    "studs_per_pixel": 4.0,
+    "units": "studs"
+  },
+  "elevation": {
+    "encoding": "value = round(clamp((height - min) / (max - min), 0, 1) * 65535)",
+    "max_height_studs": 64.0,
+    "min_height_studs": 0.0,
+    "world_max_y": 74.0,
+    "world_min_y": 10.0
+  },
+  "water": {
+    "note": "metadata only; not encoded in the images",
+    "water_level_studs": null,
+    "world_water_y": null
+  },
+  "report": {
+    "width_px": 40,
+    "height_px": 24,
+    "studs_per_pixel": 4.0,
+    "data_min": 4.0,
+    "data_max": 40.0,
+    "clipped_low": 0,
+    "clipped_high": 0,
+    "quantization_step": 0.000976577401388571,
+    "max_quantization_error": 0.0004882887006942855,
+    "exceeds_roblox_limit": false,
+    "materials": [
+      [
+        "Grass",
+        240
+      ],
+      [
+        "Rock",
+        240
+      ],
+      [
+        "Sand",
+        240
+      ],
+      [
+        "Snow",
+        240
+      ]
+    ]
+  },
+  "not_exported": [
+    "Layers, masks and splines are baked into the exported heights; they are not editable in Roblox."
+  ],
+  "roblox": {
+    "docs": "https://create.roblox.com/docs/building-and-visuals/studio-modeling/terrain",
+    "import_region_center_studs": [
+      0.0,
+      42.0,
+      0.0
+    ],
+    "import_region_size_studs": [
+      160.0,
+      64.0,
+      96.0
+    ],
+    "status": "Orientation, 4 studs/px, vertical scale and >8-bit precision verified in Studio (TEST-007, 2026-11-21). Absolute placement: Studio's heightmap importer placed the terrain about one voxel low in Y and Z (-3.6 / ~-4 studs, measured once, unverified); this is a property of that importer (schema 1.2 section 2.2), so request Position Y + 4 and Z + 4 to compensate."
+  }
+}

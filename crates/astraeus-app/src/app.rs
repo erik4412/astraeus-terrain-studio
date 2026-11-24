@@ -182,6 +182,11 @@ pub struct EditorApp {
     pub polylines: Vec<(u64, Vec<astraeus_core::spline::Sample>)>,
     /// Cached diagnostics per spline (rebuilt with the polylines).
     pub diags: Vec<(u64, astraeus_core::spline::Diagnostics)>,
+    /// Bumped whenever the composite changes (keys the water preview cache).
+    pub comp_rev: u64,
+    /// Roblox water preview triangles (§8.2), keyed by (comp_rev, water inputs hash).
+    pub water_mesh: Option<(u64, Vec<astraeus_render::ColorVertex>)>,
+    pub water_stats: crate::water_ui::WaterStats,
     /// The spline whose points are being placed by clicking (cleared by Enter, Esc, tool change).
     pub placing: Option<u64>,
     pub renderer: ViewportRenderer,
@@ -264,6 +269,9 @@ impl EditorApp {
             doc,
             polylines: vec![],
             diags: vec![],
+            comp_rev: 0,
+            water_mesh: None,
+            water_stats: Default::default(),
             placing: None,
             renderer,
             texture: None,
@@ -367,6 +375,7 @@ impl EditorApp {
             return;
         }
         self.doc.evaluate(rect, &mut self.comp, &self.polylines);
+        self.comp_rev += 1;
         self.bounds.include(&self.comp, rect);
         let grown = Rect { x0: rect.x0.saturating_sub(1), y0: rect.y0.saturating_sub(1), x1: (rect.x1 + 1).min(full.x1), y1: (rect.y1 + 1).min(full.y1) };
         self.dirty = Some(self.dirty.map_or(grown, |d| d.union(grown)));
@@ -779,15 +788,16 @@ impl EditorApp {
                 path.set_extension("wfgworld");
             }
             let result = astraeus_project::wfg::write(&path, &plan).map_err(|e| e.to_string());
-            Outcome::PackageWritten { path, result }
+            Outcome::PackageWritten { path, result, plan }
         });
     }
 
-    pub fn package_written(&mut self, path: PathBuf, result: Result<u64, String>) {
+    pub fn package_written(&mut self, path: PathBuf, result: Result<u64, String>, plan: &astraeus_project::wfg::PackagePlan) {
         match result {
             Ok(n) => {
                 let rev = self.doc.export_revision + 1;
-                self.edit(&format!("Worldforger export revision {rev}"), |d| d.export_revision = rev);
+                // Revision and per-spline source revisions (ownership) in one undo step.
+                self.edit(&format!("Worldforger export revision {rev}"), |d| astraeus_project::wfg::commit_export(d, plan));
                 self.dialogs.export = None;
                 self.notify(format!("Wrote {} ({:.2} MB, revision {rev})", path.display(), n as f64 / 1e6), false);
             }
@@ -925,7 +935,7 @@ impl EditorApp {
                 }
                 Outcome::ImportDecoded { result } => self.import_decoded(result),
                 Outcome::ImportDone { mode, content, name, result } => self.import_committed(mode, result, content, name),
-                Outcome::PackageWritten { path, result } => self.package_written(path, result),
+                Outcome::PackageWritten { path, result, plan } => self.package_written(path, result, &plan),
                 Outcome::LuauWritten { path, result } => match result {
                     Ok(n) => self.notify(format!("Wrote generated Luau {} ({} KB)", path.display(), n / 1024), false),
                     Err(e) => self.dialogs.error = Some(("Luau export failed".into(), e)),

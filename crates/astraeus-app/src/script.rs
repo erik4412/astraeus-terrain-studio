@@ -645,7 +645,7 @@ impl Script {
                 let intact = std::fs::read(&p).unwrap_or_default() == before;
                 self.check("failed package write leaves the previous package intact", refused && intact, "");
                 let rev0 = app.doc.export_revision;
-                app.package_written(p.clone(), written.as_ref().map(|n| *n).map_err(|e| e.to_string()));
+                app.package_written(p.clone(), written.as_ref().map(|n| *n).map_err(|e| e.to_string()), &plan);
                 self.check("package export increments the export revision (undoable edit)", app.doc.export_revision == rev0 + 1, format!("revision {}", app.doc.export_revision));
                 let bytes = std::fs::read(&p).unwrap_or_default();
                 self.outputs.push(("demo.wfgworld", bytes.len() as u64));
@@ -729,7 +729,7 @@ impl Script {
         let plan = wfg::plan(&app.doc, "Self-test world", &app.comp, &mats);
         let p2 = self.dir.join("demo-r2.wfgworld");
         let written = wfg::write(&p2, &plan);
-        app.package_written(p2.clone(), written.as_ref().map(|n| *n).map_err(|e| e.to_string()));
+        app.package_written(p2.clone(), written.as_ref().map(|n| *n).map_err(|e| e.to_string()), &plan);
         let r2 = std::fs::read(&p2).unwrap_or_default();
         self.outputs.push(("demo-r2.wfgworld", r2.len() as u64));
         let (Ok(a), Ok(b)) = (wfg::read(&r1), wfg::read(&r2)) else {

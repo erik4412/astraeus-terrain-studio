@@ -291,7 +291,7 @@ pub fn write_export(png_path: &Path, img: &ExportImage, s: &ExportSettings, ctx:
         roblox: serde_json::json!({
             "import_region_size_studs": roblox_size,
             "import_region_center_studs": centre,
-            "status": "Orientation, 4 studs/px, vertical scale and >8-bit precision verified in Studio (TEST-007, 2026-11-21). Absolute placement UNVERIFIED: a -3.6 stud Y and ~-4 stud Z offset was measured and is not explained.",
+            "status": "Orientation, 4 studs/px, vertical scale and >8-bit precision verified in Studio (TEST-007, 2026-11-21). Absolute placement: Studio's heightmap importer placed the terrain about one voxel low in Y and Z (-3.6 / ~-4 studs, measured once, unverified); this is a property of that importer (schema 1.2 section 2.2), so request Position Y + 4 and Z + 4 to compensate.",
             "docs": "https://create.roblox.com/docs/building-and-visuals/studio-modeling/terrain",
         }),
     };
@@ -333,6 +333,12 @@ fn import_instructions(
     t += &format!("3. Set the region Position to {:.2}, {:.2}, {:.2}\r\n", centre[0], centre[1], centre[2]);
     t += &format!("4. Set the region Size to     {:.2}, {:.2}, {:.2}  (X, Y, Z studs)\r\n", size[0], size[1], size[2]);
     t += "5. Click Generate.\r\n\r\n";
+    t += &format!(
+        "Note (TEST-007, measured once, unverified): Studio's heightmap importer placed the terrain about one voxel low in Y and Z. To compensate, request Position {:.2}, {:.2}, {:.2} (Y + 4 and Z + 4). The WorldForger plugin writes voxels itself and is not affected.\r\n\r\n",
+        centre[0],
+        centre[1] + 4.0,
+        centre[2] + 4.0
+    );
     t += &format!("Black = {:.3} studs, white = {:.3} studs (relative to the datum at Y {:.3}).\r\n", s.min_height, s.max_height, img.origin[1]);
     t += &format!("Quantization: {:.6} studs per level. Clipped samples: {} below, {} above.\r\n", r.quantization_step, r.clipped_low, r.clipped_high);
     if img.studs_per_pixel != ROBLOX_STUDS_PER_PIXEL {
@@ -415,5 +421,6 @@ mod tests {
         assert_eq!(&buf[3..6], &Material::Grass.colormap_rgb());
         let txt = std::fs::read_to_string(paths.instructions).unwrap();
         assert!(txt.contains("Sea Level") && txt.contains("Position"));
+        assert!(txt.contains("TEST-007") && txt.contains("unverified"), "importer shift note (schema 2.2)");
     }
 }

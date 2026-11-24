@@ -2,7 +2,7 @@
 //! (reverse, duplicate, downhill, snap, bake) and finishing or cancelling a spline
 //! that is being placed. Every command is one undo step through `EditorApp::edit`.
 
-use astraeus_core::spline::{IssueKind, Spline, SplineKind, SplineMode, SplineProfile};
+use astraeus_core::spline::{IssueKind, PointMode, Spline, SplineKind, SplineMode, SplineProfile, Tangent};
 use astraeus_core::{ControlPoint, Material};
 use eframe::egui::{self, RichText};
 
@@ -122,6 +122,7 @@ enum Cmd {
     Reverse,
     Duplicate,
     Downhill,
+    CorrectDownhill,
     Snap,
     Bake,
     Delete,
@@ -181,10 +182,10 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
     });
     ui.horizontal(|ui| {
         ui.checkbox(&mut edited.enabled, "Affects terrain");
-        ui.add_enabled(kind != SplineKind::River, egui::Checkbox::new(&mut edited.closed, "Closed")).on_hover_text("Closed loops wrap the curve (not available for rivers; needs 3 points)");
+        ui.add_enabled(!kind.is_water(), egui::Checkbox::new(&mut edited.closed, "Closed")).on_hover_text("Closed loops wrap the curve (not available for rivers and streams; needs 3 points)");
     });
     let (uses_depth, uses_height) = match kind {
-        SplineKind::River | SplineKind::Valley => (true, false),
+        SplineKind::River | SplineKind::Stream | SplineKind::Valley => (true, false),
         SplineKind::Ridge => (false, true),
         SplineKind::Custom => (edited.settings.mode == SplineMode::Lower, edited.settings.mode == SplineMode::Raise),
         _ => (false, false),
@@ -199,9 +200,14 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             });
             ui.end_row();
         }
-        ui.label(if kind == SplineKind::River { "Channel width" } else { "Width" });
+        ui.label(if kind.is_water() { "Channel width" } else { "Width" });
         drag(ui, &mut edited.width, 0.25, 1.0, 4096.0, " studs");
         ui.end_row();
+        if kind.has_edge() {
+            ui.label(if kind.is_water() { "Bank" } else { "Shoulder" }).on_hover_text("Widens the full-strength zone beyond the half-width before the falloff starts");
+            drag(ui, &mut edited.edge, 0.25, 0.0, 4096.0, " studs");
+            ui.end_row();
+        }
         ui.label("Falloff");
         drag(ui, &mut edited.falloff, 0.25, 0.0, 4096.0, " studs");
         ui.end_row();
@@ -221,7 +227,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.selectable_value(&mut edited.profile, SplineProfile::Linear, "Linear");
         });
         ui.end_row();
-        ui.label(if kind == SplineKind::River { "Bed material" } else { "Material" });
+        ui.label(if kind.is_water() { "Bed material" } else { "Material" });
         egui::ComboBox::from_id_salt("spline_material").selected_text(edited.material.map_or("None (terrain rules)", |m| m.display_name())).show_ui(ui, |ui| {
             ui.selectable_value(&mut edited.material, None, "None (terrain rules)");
             for m in Material::ALL {
@@ -229,6 +235,18 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         });
         ui.end_row();
+        if kind.has_edge() {
+            ui.label(if kind.is_water() { "Bank material" } else { "Shoulder material" });
+            ui.add_enabled_ui(edited.edge > 0.0, |ui| {
+                egui::ComboBox::from_id_salt("spline_edge_material").selected_text(edited.edge_material.map_or("None (terrain rules)", |m| m.display_name())).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut edited.edge_material, None, "None (terrain rules)");
+                    for m in Material::ALL {
+                        ui.selectable_value(&mut edited.edge_material, Some(m), m.display_name());
+                    }
+                });
+            });
+            ui.end_row();
+        }
         if kind.grades() {
             ui.label("Max grade");
             drag(ui, &mut edited.settings.max_grade_pct, 0.1, 0.0, 200.0, " %");
@@ -240,11 +258,15 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
     });
     if let Some((_, d)) = app.diags.iter().find(|(id, _)| *id == sid) {
         ui.label(format!(
-            "Length {:.1} studs · max grade {:.1}%{}",
+            "Length {:.1} studs · max grade {:.1}% · mean {:.1}% · drop {:.2} studs{}",
             d.length,
             d.max_grade_pct,
+            d.mean_grade_pct,
+            d.drop,
             if d.min_radius.is_finite() { format!(" · tightest bend {:.0} studs", d.min_radius) } else { String::new() }
         ));
+        let (ty, ver) = sp.component_version();
+        ui.label(RichText::new(format!("Exports as {ty} v{ver}{}", if sp.kind != SplineKind::Stream && ver > sp.kind.component().1 { " (1.2 geometry: WorldForger 1.1 preserves it without drawing)" } else { "" })).small().color(theme::TEXT_DIM));
         let warn = |ui: &mut egui::Ui, t: String| {
             ui.label(RichText::new(t).color(theme::WARN));
         };
@@ -273,7 +295,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     ui.label(
         RichText::new(match kind {
-            SplineKind::River => "Elevation = water surface; flow runs from the first point to the last.",
+            SplineKind::River | SplineKind::Stream => "Elevation = water surface; flow runs from the first point to the last. WorldForger fills the channel with water.",
             SplineKind::Road | SplineKind::Path => "Elevation = surface (grade profile).",
             SplineKind::Custom => "Elevation is used by Flatten mode only.",
             _ => "Elevation is a reference only; the effect is Height / Depth.",
@@ -323,29 +345,76 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         if over != has_override {
             edited.points[k].width = over.then_some(edited.width);
         }
-        let has_handles = edited.points[k].handle_in.is_some() || edited.points[k].handle_out.is_some();
-        let mut hand = has_handles;
-        ui.checkbox(&mut hand, "Bézier handles").on_hover_text("A segment is a cubic Bézier only when both of its end points have the facing handle");
-        if hand != has_handles {
-            if hand {
+        for (label, is_depth, used) in [("Own depth", true, uses_depth), ("Own height", false, uses_height)] {
+            if !used {
+                continue;
+            }
+            let (block, v) = if is_depth { (edited.depth, &mut edited.points[k].depth) } else { (edited.height, &mut edited.points[k].height) };
+            let mut on = v.is_some();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut on, label).on_hover_text("Overrides the spline value at this point; interpolated linearly along the curve");
+                if let Some(x) = v.as_mut() {
+                    drag(ui, x, 0.1, 0.0, 1000.0, " studs");
+                }
+            });
+            if on != v.is_some() {
+                *v = on.then_some(block);
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("Point type");
+            let p = &mut edited.points[k];
+            egui::ComboBox::from_id_salt("point_mode").selected_text(p.mode.label()).show_ui(ui, |ui| {
+                for m in PointMode::ALL {
+                    ui.selectable_value(&mut p.mode, m, m.label()).on_hover_text(match m {
+                        PointMode::Smooth => "Curved through the point; manual handles stay collinear",
+                        PointMode::Linear => "Straight segment on its side (both ends linear: a straight line)",
+                        PointMode::Corner => "Sharp tangent break; manual handles move independently",
+                    });
+                }
+            });
+            let label = match p.tangent {
+                None => "Legacy (1.1)",
+                Some(Tangent::Auto) => "Automatic",
+                Some(Tangent::Manual) => "Manual handles",
+            };
+            egui::ComboBox::from_id_salt("point_tangent").selected_text(label).show_ui(ui, |ui| {
+                if ui.selectable_label(p.tangent == Some(Tangent::Auto), "Automatic").clicked() {
+                    p.tangent = Some(Tangent::Auto);
+                }
+                if ui.selectable_label(p.tangent == Some(Tangent::Manual), "Manual handles").clicked() && p.tangent != Some(Tangent::Manual) {
+                    p.tangent = Some(Tangent::Manual);
+                }
+                if p.tangent.is_none() {
+                    let _ = ui.selectable_label(true, "Legacy (1.1)");
+                }
+            });
+        });
+        let manual = edited.points[k].tangent == Some(Tangent::Manual) || (edited.points[k].tangent.is_none() && (edited.points[k].handle_in.is_some() || edited.points[k].handle_out.is_some()));
+        if manual && edited.points[k].mode != PointMode::Linear {
+            if edited.points[k].handle_in.is_none() && edited.points[k].handle_out.is_none() {
                 let (i, o) = default_handles(&edited.points, k);
                 edited.points[k].handle_in = Some(i);
                 edited.points[k].handle_out = Some(o);
-            } else {
-                edited.points[k].handle_in = None;
-                edited.points[k].handle_out = None;
             }
-        }
-        let pt = &mut edited.points[k];
-        for (label, h) in [("In", &mut pt.handle_in), ("Out", &mut pt.handle_out)] {
-            if let Some(h) = h {
+            for (label, out_side) in [("In", false), ("Out", true)] {
+                let cur = if out_side { edited.points[k].handle_out } else { edited.points[k].handle_in };
+                let mut h = cur.unwrap_or([0.0; 3]);
+                let mut changed = false;
                 ui.horizontal(|ui| {
                     ui.label(label);
                     for v in h.iter_mut() {
-                        ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2));
+                        changed |= ui.add(egui::DragValue::new(v).speed(0.5).max_decimals(2)).changed();
                     }
                 });
+                if changed {
+                    // Smooth points keep the opposite handle collinear (§5.1 editor constraint).
+                    edited.set_handle(k, out_side, h);
+                }
             }
+        } else if edited.points[k].tangent == Some(Tangent::Auto) {
+            edited.points[k].handle_in = None;
+            edited.points[k].handle_out = None;
         }
     }
     ui.add_space(4.0);
@@ -363,8 +432,11 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         if ui.button("Duplicate").clicked() {
             cmd = Some(Cmd::Duplicate);
         }
-        if kind == SplineKind::River && ui.button("Make downhill").on_hover_text("Lower each point to at most the previous elevation").clicked() {
+        if kind.is_water() && ui.button("Make downhill").on_hover_text("Lower each point to at most the previous elevation").clicked() {
             cmd = Some(Cmd::Downhill);
+        }
+        if kind.is_water() && ui.button("Correct downhill (0.25 studs/point)").on_hover_text("Make downhill, then lower each point at least 0.25 studs below the previous one; never raises a point").clicked() {
+            cmd = Some(Cmd::CorrectDownhill);
         }
         if ui.button("Snap to terrain").on_hover_text("Set every point's elevation to the terrain under it (without this spline)").clicked() {
             cmd = Some(Cmd::Snap);
@@ -387,6 +459,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         Some(Cmd::Reverse) => app.modify_spline(sid, "Reverse spline", Spline::reverse),
         Some(Cmd::Duplicate) => app.duplicate_spline(sid),
         Some(Cmd::Downhill) => app.modify_spline(sid, "Make river downhill", Spline::make_downhill),
+        Some(Cmd::CorrectDownhill) => app.modify_spline(sid, "Correct river downhill", |s| s.correct_downhill(0.25)),
         Some(Cmd::Snap) => app.snap_spline_to_terrain(sid),
         Some(Cmd::Bake) => app.bake_spline(sid),
         Some(Cmd::Extend) => {

@@ -405,6 +405,7 @@ pub fn right_panel(app: &mut EditorApp, ui: &mut egui::Ui) {
         // [wave2:B] begin
         egui::CollapsingHeader::new("Vegetation").default_open(false).show(ui, |ui| crate::vegetation_ui::panel(app, ui));
         // [wave2:B] end
+        egui::CollapsingHeader::new("Water").default_open(false).show(ui, |ui| crate::water_ui::panel(app, ui));
         egui::CollapsingHeader::new("View").default_open(false).show(ui, |ui| view_props(app, ui));
         egui::CollapsingHeader::new("Terrain").default_open(false).show(ui, |ui| terrain_props(app, ui));
         egui::CollapsingHeader::new("History").default_open(false).show(ui, |ui| {
@@ -820,10 +821,15 @@ fn material_combo(ui: &mut egui::Ui, id: &str, m: &mut Material) {
 }
 
 fn object_props(app: &mut EditorApp, ui: &mut egui::Ui) {
-    if ui.button("Import OBJ mesh…").clicked() {
-        app.request(Command::ImportMesh);
-    }
-    ui.label(RichText::new("OBJ (v/f; polygons triangulated; units = studs). Meshes are references for composition and never change terrain heights; they are not exported to the heightmap.").small().color(theme::TEXT_DIM));
+    ui.horizontal(|ui| {
+        if ui.button("Import OBJ mesh…").clicked() {
+            app.request(Command::ImportMesh);
+        }
+        if ui.button("+ Roblox object").on_hover_text("An object without an OBJ: give it a Roblox asset id, or WorldForger places a placeholder part").clicked() {
+            app.add_placeholder_object();
+        }
+    });
+    ui.label(RichText::new("OBJ (v/f; polygons triangulated; units = studs). Objects never change terrain heights; they are exported as object.placement (file name only, never the path).").small().color(theme::TEXT_DIM));
     ui.checkbox(&mut app.mesh_snap, "Snap to terrain while dragging");
     let Some(id) = app.selected_mesh else {
         ui.label(RichText::new("Click a mesh in the viewport or the scene list.").color(theme::TEXT_DIM));
@@ -857,6 +863,7 @@ fn object_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     });
     ui.checkbox(&mut e.visible, "Visible");
+    crate::objects_ui::placement_props(ui, &mut e);
     ui.horizontal(|ui| {
         if ui.button("Snap to terrain").clicked()
             && let Some(h) = app.comp_height_world(e.position[0], e.position[2]) {
@@ -866,7 +873,10 @@ fn object_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.request(Command::DeleteSelected);
         }
     });
-    let valid = e.position.iter().chain(&e.rotation_deg).chain(&e.scale).all(|v| v.is_finite()) && e.scale.iter().all(|s| s.abs() > 1e-6);
+    let valid = e.validate().is_ok();
+    if let Err(err) = e.validate() {
+        ui.label(RichText::new(err).color(theme::WARN));
+    }
     if e != m && valid {
         app.live(&format!("Edit {}", m.name), |d| {
             if let Some(x) = d.meshes.iter_mut().find(|x| x.id == id) {
@@ -881,20 +891,8 @@ fn view_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.label("Contour interval");
         ui.add(egui::DragValue::new(&mut app.view.contour_interval).range(0.0..=10_000.0).speed(0.25).suffix(" studs")).on_hover_text("0 hides contours; every 5th line is major");
         ui.end_row();
-        ui.label("Water level");
-        let mut has = app.doc.water_level.is_some();
-        let mut w = app.doc.water_level.unwrap_or(0.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut has, "");
-            ui.add_enabled(has, egui::DragValue::new(&mut w).speed(0.25).suffix(" studs"));
-        });
-        let nw = has.then_some(w);
-        if nw != app.doc.water_level {
-            app.live("Water level", |d| d.water_level = nw);
-        }
-        ui.end_row();
     });
-    ui.label(RichText::new("Water level is exported as metadata; Studio's heightmap import does not create water.").small().color(theme::TEXT_DIM));
+    ui.label(RichText::new("Water (ocean, lakes, rivers) is edited in the Water section; the preview shows Roblox water where the column surface is above the terrain. Studio's heightmap import does not create water; WorldForger does.").small().color(theme::TEXT_DIM));
     if app.roblox_preview {
         ui.label(RichText::new("Roblox preview assumptions: 4 × 4-stud cells sampled at cell centres, 16-bit quantization over the terrain range, materials from the colormap key. Studio's voxel meshing and the measured -3.6 stud offset are not modelled.").small().color(theme::WARN));
     }

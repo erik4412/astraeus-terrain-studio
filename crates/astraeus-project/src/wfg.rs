@@ -1694,4 +1694,239 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before, "previous package intact");
         assert!(write(&dir, &p).is_err(), "directory target fails cleanly");
     }
+    /// Re-encodes a package after editing its manifest JSON (payload bytes unchanged).
+    fn reencode(bytes: &[u8], f: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mlen = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let mut m: Value = serde_json::from_slice(&bytes[HEADER_SIZE..HEADER_SIZE + mlen]).unwrap();
+        f(&mut m);
+        let json = serde_json::to_vec(&m).unwrap();
+        let mut out = bytes[..16].to_vec();
+        out.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(&json).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&bytes[HEADER_SIZE + mlen..]);
+        out
+    }
+
+    fn water_doc() -> Document {
+        let mut d = every_kind_doc();
+        d.water_level = Some(20.0);
+        d.ocean_coverage = OceanCoverage::Mask;
+        let id = d.alloc_id();
+        let (x, z) = d.spec.sample_xz(10, 40);
+        let mut lake = Lake::new(id, "Pond", [x, z], 95.0);
+        lake.limit = Some([2, 36, 20, 46]);
+        lake.color = Some([0.1, 0.4, 0.5]);
+        d.lakes.push(lake);
+        let id = d.alloc_id();
+        d.waterfalls.push(Waterfall { id, uuid: "00000000-0000-4000-8000-0000000000f1".into(), name: "Falls".into(), position: [0.0, 40.0, 0.0], top: 40.0, bottom: 30.0, width: 6.0, spline: None, metadata: Default::default() });
+        d.roblox_settings = Some(RobloxSettings { grass_length: 5.0, ..Default::default() });
+        let id = d.alloc_id();
+        let mut o = MeshObject::new(id, "Crate", "", [4.0, 10.0, 4.0]);
+        o.roblox_asset_id = Some("1234567".into());
+        o.asset_kind = AssetKind::Model;
+        o.layer = "props".into();
+        o.pivot = Pivot::Bottom;
+        d.meshes.push(o);
+        d
+    }
+
+    #[test]
+    fn lead_rulings_duplicate_ids_axis_mask_dims_and_uuid_mismatch_reject() {
+        let good = package_of(&water_doc());
+        read(&good).unwrap();
+        let dup = reencode(&good, |m| {
+            let c = m["components"][1].clone();
+            m["components"].as_array_mut().unwrap().push(c);
+        });
+        assert!(matches!(read(&dup), Err(PackageError::Malformed(e)) if e.contains("duplicate component id")));
+        let dup_p = reencode(&good, |m| m["payloads"][1]["id"] = json!("terrain.height"));
+        assert!(matches!(read(&dup_p), Err(PackageError::Malformed(e)) if e.contains("duplicate payload id")));
+        let wide = reencode(&good, |m| m["world"]["samples"] = json!([4097, 2]));
+        assert!(matches!(read(&wide), Err(PackageError::TooLarge(_))), "4096 is per axis");
+        let mask = reencode(&good, |m| {
+            let p = m["payloads"].as_array_mut().unwrap().iter_mut().find(|p| p["id"] == "water.bodies").unwrap();
+            let (a, b) = (p["dims"][0].as_u64().unwrap(), p["dims"][1].as_u64().unwrap());
+            p["dims"] = json!([a * 2, b / 2]);
+        });
+        assert!(matches!(read(&mask), Err(PackageError::Malformed(e)) if e.contains("water.bodies")), "mask dims must equal world.samples");
+        let mis = reencode(&good, |m| {
+            let c = m["components"].as_array_mut().unwrap().iter_mut().find(|c| c["type"] == "path.road").unwrap();
+            c["params"]["spline"]["uuid"] = json!("not-the-id");
+        });
+        assert!(matches!(read(&mis), Err(PackageError::Malformed(e)) if e.contains("does not match")));
+    }
+
+    #[test]
+    fn materials_base_is_written_with_height_base_and_excludes_spline_materials() {
+        let d = every_kind_doc();
+        let pkg_bytes = package_of(&d);
+        let pkg = read(&pkg_bytes).unwrap();
+        let (m, mb) = (materials(&pkg).unwrap(), pkg.payload("terrain.materials_base").expect("written with height_base"));
+        assert_eq!(m.len(), mb.len());
+        let asphalt = Material::Asphalt.index();
+        let diff = m.iter().zip(mb).filter(|(a, b)| a != b).count();
+        assert!(diff > 50 && m.iter().zip(mb).filter(|(a, b)| a != b).all(|(a, _)| *a == asphalt), "differs only under spline materials");
+        assert!(!mb.contains(&asphalt));
+        let mut none = d.clone();
+        none.splines.clear();
+        let b = package_of(&none);
+        let p = read(&b).unwrap();
+        assert!(p.payload("terrain.materials_base").is_none() && p.payload("terrain.height_base").is_none());
+        assert_eq!(materials_base(&p), materials(&p), "readers fall back to terrain.materials");
+    }
+
+    #[test]
+    fn water_objects_and_settings_round_trip() {
+        let d = water_doc();
+        let bytes = package_of(&d);
+        let pkg = read(&bytes).unwrap();
+        assert!(pkg.invalid.is_empty(), "{:?}", pkg.invalid);
+        assert_eq!(ocean(&pkg), Some((20.0, true)));
+        let b = bodies(&pkg).expect("water.bodies written");
+        let s = d.spec;
+        assert_eq!(b.len(), s.sample_count());
+        let lakes: Vec<Lake> = lakes(&pkg).into_iter().map(Result::unwrap).collect();
+        assert_eq!((lakes.len(), lakes[0].index, lakes[0].uuid.as_str(), lakes[0].color), (1, 1, d.lakes[0].uuid.as_str(), Some([0.1, 0.4, 0.5])));
+        let ins = b.iter().filter(|v| **v == 1).count();
+        assert!(ins > 0 && b.iter().any(|v| *v == water::BODY_OCEAN) == d.composite().heights().iter().any(|h| *h < 20.0));
+        // The §8.2 column rule over the package equals the one over the document.
+        let rivers: Vec<Vec<astraeus_core::spline::SampleF32>> = splines(&pkg).into_iter().flatten().filter(|s| s.kind.is_water() && s.enabled).map(|s| s.polyline_f32()).collect();
+        let refs: Vec<&[astraeus_core::spline::SampleF32]> = rivers.iter().map(|v| v.as_slice()).collect();
+        let (mut lakes_d, comp) = (d.lakes.clone(), d.composite());
+        let (bd, _) = water::bodies_raster(&s, comp.heights(), Some(Ocean { surface: 20.0, coverage: OceanCoverage::Mask }), &mut lakes_d);
+        assert_eq!(bd.as_slice(), b);
+        for j in (0..s.rows).step_by(5) {
+            for i in (0..s.columns).step_by(5) {
+                let (x, z) = s.sample_xz(i, j);
+                let a = water::column_surface_pl(&s, Some(b), ocean(&pkg), &lakes, &refs, x as f64, z as f64);
+                let e = water::column_surface(&s, Some(&bd), Some((20.0, true)), &lakes_d, &d.splines.iter().filter(|s| s.kind.is_water()).collect::<Vec<_>>(), x as f64, z as f64);
+                assert_eq!(a, e);
+            }
+        }
+        let wf = waterfalls(&pkg).remove(0).unwrap();
+        assert_eq!((wf.top, wf.bottom), (40.0, 30.0));
+        let (id, o) = objects(&pkg).into_iter().find(|(_, o)| o.as_ref().is_ok_and(|o| o.name == "Crate")).unwrap();
+        let o = o.unwrap();
+        assert_eq!(id, format!("object:{}", d.meshes[1].uuid));
+        assert_eq!((o.roblox_asset_id.as_deref(), o.asset_kind, o.layer.as_str(), o.pivot), (Some("1234567"), AssetKind::Model, "props", Pivot::Bottom));
+        let c = pkg.known.iter().find(|c| c.id == id).unwrap();
+        assert_eq!((c.status, c.assets[0].file_name.clone()), (Compatibility::Native, None));
+        assert_eq!(terrain_settings(&pkg).unwrap().grass_length, 5.0);
+        let plan = plan(&d, "x", &d.composite(), &vec![0; s.sample_count()]);
+        assert!(plan.manifest.report.warnings.iter().any(|w| w.contains("GrassLength")));
+        assert!(plan.manifest.report.unsupported.iter().any(|w| w.contains("Pond")), "per-lake colour reported");
+        let rows = readiness(&plan);
+        let outcome = |t: &str| rows.iter().find(|r| r.type_ == t).map(|r| r.outcome);
+        assert_eq!(outcome("water.waterfall"), Some(Outcome::MetadataOnly));
+        assert_eq!(outcome("water.lake"), Some(Outcome::Native));
+        assert_eq!(outcome("water.stream"), Some(Outcome::Converted));
+        assert_eq!(outcome("terrain.material_rules"), None);
+        assert_eq!(rows.len(), plan.manifest.components.len());
+    }
+
+    #[test]
+    fn geometry_mesh_v1_is_migrated_and_bad_objects_are_invalid() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/packages/tiny_valid.wfgworld");
+        let bytes = std::fs::read(path).unwrap();
+        let pkg = read(&bytes).unwrap();
+        let (id, o) = objects(&pkg).remove(0);
+        let o = o.unwrap();
+        assert_eq!((id.starts_with("mesh:"), o.uuid.as_str(), o.layer.as_str(), o.placeholder_size), (true, id.strip_prefix("mesh:").unwrap(), "default", [4.0; 3]));
+        let good = package_of(&water_doc());
+        let bad = |f: &dyn Fn(&mut Value)| {
+            let b = reencode(&good, |m| {
+                let c = m["components"].as_array_mut().unwrap().iter_mut().find(|c| c["type"] == "object.placement").unwrap();
+                f(c);
+            });
+            read(&b).unwrap().invalid.len()
+        };
+        assert_eq!(bad(&|c| c["assets"][0]["roblox_asset_id"] = json!("0123")), 1);
+        assert_eq!(bad(&|c| c["assets"][0]["file_name"] = json!("../../etc/passwd")), 1);
+        assert_eq!(bad(&|c| c["transform"]["position"][0] = json!(2e6)), 1);
+        assert_eq!(bad(&|c| c["params"]["layer"] = json!("x".repeat(65))), 1);
+        assert_eq!(bad(&|c| c["name"] = json!(format!("Crate\t{}", "N".repeat(100)))), 0, "names are cleaned, not rejected");
+        let lake_bad = reencode(&good, |m| {
+            let c = m["components"].as_array_mut().unwrap().iter_mut().find(|c| c["type"] == "water.lake").unwrap();
+            c["params"]["index"] = json!(255);
+        });
+        assert!(read(&lake_bad).unwrap().invalid[0].reason.contains("1–254"));
+    }
+
+    #[test]
+    fn minimum_version_rule_and_stable_source_revisions() {
+        let mut d = every_kind_doc();
+        for s in &mut d.splines {
+            for p in &mut s.points {
+                p.tangent = None; // 1.1 data: handles are legacy
+            }
+            s.edge = 0.0;
+        }
+        let p = plan(&d, "x", &d.composite(), &vec![0; d.spec.sample_count()]);
+        let ver = |p: &PackagePlan, t: &str| p.manifest.components.iter().find(|c| c["type"] == t).map(|c| c["version"].as_u64().unwrap());
+        assert_eq!((ver(&p, "path.road"), ver(&p, "path.trail"), ver(&p, "terrain.ridge"), ver(&p, "water.stream")), (Some(2), Some(1), Some(1), Some(1)));
+        let road = p.manifest.components.iter().find(|c| c["type"] == "path.road").unwrap();
+        assert!(road["params"]["spline"]["points"][0].get("tangent").is_none(), "legacy points are written without tangent");
+        assert_eq!(road["params"]["spline"]["ownership"], json!({ "owner": "package", "project_id": d.project_id, "source_revision": 1 }));
+        assert_eq!(road["params"]["spline"]["display_name"], "Road 1");
+        d.splines[0].points[1].mode = PointMode::Linear;
+        d.splines[1].edge = 2.0;
+        let p2 = plan(&d, "x", &d.composite(), &vec![0; d.spec.sample_count()]);
+        assert_eq!((ver(&p2, "path.road"), ver(&p2, "path.trail")), (Some(3), Some(2)));
+        let trail = p2.manifest.components.iter().find(|c| c["type"] == "path.trail").unwrap();
+        assert_eq!((trail["params"]["spline"]["shoulder"].as_f64(), trail["params"]["spline"]["bank"].as_f64()), (Some(2.0), Some(0.0)));
+        // Revision 1 written; revision 2 of an unchanged spline keeps source_revision 1 and its fingerprint.
+        commit_export(&mut d, &p2);
+        let fp = |p: &PackagePlan, i: usize| p.manifest.components.iter().filter(|c| c["id"].as_str().unwrap().starts_with("spline:")).nth(i).unwrap()["fingerprint"].clone();
+        d.splines[3].points[0].x += 1.0;
+        let p3 = plan(&d, "x", &d.composite(), &vec![0; d.spec.sample_count()]);
+        assert_eq!(p3.manifest.project["export_revision"], 2);
+        assert_eq!(fp(&p3, 0), fp(&p2, 0), "unchanged spline: same fingerprint across revisions");
+        assert_ne!(fp(&p3, 3), fp(&p2, 3));
+        let s3 = p3.manifest.components.iter().filter(|c| c["id"].as_str().unwrap().starts_with("spline:")).nth(3).unwrap();
+        assert_eq!(s3["params"]["spline"]["ownership"]["source_revision"], 2);
+    }
+
+    #[test]
+    fn blocking_errors_stop_the_write() {
+        let mut d = water_doc();
+        d.meshes[0].roblox_asset_id = Some("12x".into());
+        let p = plan(&d, "x", &d.composite(), &vec![0; d.spec.sample_count()]);
+        assert!(p.blocking.iter().any(|b| b.contains("Rock")));
+        let dir = std::env::temp_dir().join(format!("astraeus-wfg-block-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.wfgworld");
+        assert!(write(&path, &p).is_err() && !path.exists());
+    }
+
+    /// The independent QA fixtures (tests/fixtures/packages/qa, when present) against their expectations.
+    #[test]
+    fn qa_fixtures_meet_their_expectations() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/packages/qa");
+        let Ok(text) = std::fs::read_to_string(dir.join("expectations.json")) else { return };
+        let e: Value = serde_json::from_str(&text).unwrap();
+        let mut checked = 0;
+        for (name, x) in e["fixtures"].as_object().unwrap() {
+            let Ok(bytes) = std::fs::read(dir.join(format!("{name}.wfgworld"))) else { continue };
+            let r = read(&bytes);
+            let expect = x["expect"].as_str().unwrap();
+            let class = x["reason_class"].as_str().unwrap_or("");
+            // Lead rulings override QA: an id/uuid mismatch rejects; vegetation rules are B's reader.
+            let ok = match (expect, &r) {
+                (_, Err(_)) if class == "malformed.uuid_mismatch" => true,
+                ("reject", r) => r.is_err(),
+                ("accept", Ok(_)) => true,
+                ("accept_component_invalid", Ok(p)) => !p.invalid.is_empty() || class == "limit.vegetation",
+                _ => false,
+            };
+            assert!(ok, "{name}: expected {expect} ({class}), got {:?}", r.as_ref().map(|p| p.invalid.len()).map_err(|e| e.to_string()));
+            if name == "qa-v12-neg-long-name" {
+                let p = r.unwrap();
+                assert!(p.known.iter().any(|c| c.name.chars().count() == 80 && c.name.starts_with("Crate ")));
+            }
+            checked += 1;
+        }
+        assert!(checked >= 20, "{checked} fixtures checked");
+    }
 }

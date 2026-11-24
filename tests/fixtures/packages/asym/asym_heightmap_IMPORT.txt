@@ -1,0 +1,21 @@
+ASTRAEUS TERRAIN STUDIO - ROBLOX IMPORT INSTRUCTIONS
+
+Heightmap: asym_heightmap.png (40 x 24 px, 16-bit grayscale)
+Colormap:  asym_heightmap_colormap.png (same size, Roblox colour key)
+
+In Roblox Studio:
+1. Open the Terrain Editor and choose Import.
+2. Select the heightmap file above. Under Colormap, select the colormap file.
+3. Set the region Position to 0.00, 42.00, 0.00
+4. Set the region Size to     160.00, 64.00, 96.00  (X, Y, Z studs)
+5. Click Generate.
+
+Note (TEST-007, measured once, unverified): Studio's heightmap importer placed the terrain about one voxel low in Y and Z. To compensate, request Position 0.00, 46.00, 4.00 (Y + 4 and Z + 4). The WorldForger plugin writes voxels itself and is not affected.
+
+Black = 0.000 studs, white = 64.000 studs (relative to the datum at Y 10.000).
+Quantization: 0.000977 studs per level. Clipped samples: 0 below, 0 above.
+
+Verified in Studio (2026-11-21): image left = -X, image top = -Z, 1 px = 4 studs, height range = region Size Y.
+Not yet verified: absolute placement. A previous import sat about 3.6 studs lower and ~4 studs toward -Z than the requested region.
+
+Not included in this export: 1 layer(s) and 0 spline(s) are baked into the heights; 0 mesh object(s) are not exported.

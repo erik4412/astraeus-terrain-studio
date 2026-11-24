@@ -406,6 +406,85 @@ pub fn column_surface(spec: &TerrainSpec, bodies: Option<&[u8]>, ocean: Option<(
     column_surface_pl(spec, bodies, ocean, lakes, &refs, x, z)
 }
 
+/// Whether a spline fills water (§8.1): enabled river or stream with `metadata.fill_water != false`.
+pub fn fills_water(s: &crate::spline::Spline) -> bool {
+    s.enabled && s.kind.is_water() && s.metadata.get("fill_water").and_then(Value::as_bool) != Some(false)
+}
+
+/// §8.2 W (relative) at every sample centre, f32::NAN where there is no candidate. Same result as
+/// [`column_surface_pl`] per sample, with river candidates found by per-segment culling (fast
+/// enough for 2048 × 1536 previews).
+pub fn surface_grid(spec: &TerrainSpec, bodies: Option<&[u8]>, ocean: Option<(f32, bool)>, lakes: &[Lake], rivers: &[&[SampleF32]]) -> Vec<f32> {
+    let n = spec.sample_count();
+    let mut w = vec![f32::NAN; n];
+    let mut put = |k: usize, v: f64| {
+        let v = v as f32;
+        if w[k].is_nan() || v > w[k] {
+            w[k] = v;
+        }
+    };
+    for k in 0..n {
+        let body = bodies.map(|b| b[k]);
+        if let Some((s, mask)) = ocean
+            && (!mask || body == Some(BODY_OCEAN))
+        {
+            put(k, s as f64);
+        }
+        if let Some(v) = body.filter(|v| *v != BODY_NONE && *v != BODY_OCEAN)
+            && let Some(l) = lakes.iter().find(|l| l.index == v)
+        {
+            put(k, l.surface as f64);
+        }
+    }
+    for pl in rivers {
+        if pl.len() < 2 {
+            continue;
+        }
+        let reach = pl.iter().map(|q| q.w).fold(0.0f32, f32::max) * 0.5 + spec.spacing;
+        let (mut x0, mut z0, mut x1, mut z1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for q in pl.iter() {
+            (x0, z0, x1, z1) = (x0.min(q.x), z0.min(q.z), x1.max(q.x), z1.max(q.z));
+        }
+        let rect = crate::spline::world_rect(spec, x0 - reach, z0 - reach, x1 + reach, z1 + reach);
+        if rect.is_empty() {
+            continue;
+        }
+        let rw = rect.width() as usize;
+        // (d, y, hw) of the nearest point so far, first strictly smaller wins (§5.5).
+        let mut best = vec![(f64::INFINITY, 0.0f64, 0.0f64); rw * rect.height() as usize];
+        for s in pl.windows(2) {
+            let (a, b) = (s[0], s[1]);
+            let sr = crate::spline::world_rect(spec, a.x.min(b.x) - reach, a.z.min(b.z) - reach, a.x.max(b.x) + reach, a.z.max(b.z) + reach).intersect(rect);
+            let (ax, az, bx, bz) = (a.x as f64, a.z as f64, b.x as f64, b.z as f64);
+            let (ex, ez) = (bx - ax, bz - az);
+            let l2 = ex * ex + ez * ez;
+            for j in sr.y0..sr.y1 {
+                for i in sr.x0..sr.x1 {
+                    let (x, z) = spec.sample_xz(i, j);
+                    let (x, z) = (x as f64, z as f64);
+                    let t = if l2 > 0.0 { (((x - ax) * ex + (z - az) * ez) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                    let (px, pz) = (x - (ax + ex * t), z - (az + ez * t));
+                    let d = (px * px + pz * pz).sqrt();
+                    let e = &mut best[(j - rect.y0) as usize * rw + (i - rect.x0) as usize];
+                    if d < e.0 {
+                        *e = (d, a.y as f64 + (b.y as f64 - a.y as f64) * t, (a.w as f64 + (b.w as f64 - a.w as f64) * t) * 0.5);
+                    }
+                }
+            }
+        }
+        // Samples beyond the culled reach of every segment keep d = ∞ (never wet), as in the exact rule.
+        for j in rect.y0..rect.y1 {
+            for i in rect.x0..rect.x1 {
+                let (d, y, hw) = best[(j - rect.y0) as usize * rw + (i - rect.x0) as usize];
+                if d <= hw {
+                    put((j * spec.columns + i) as usize, y);
+                }
+            }
+        }
+    }
+    w
+}
+
 /// Whether a column with terrain surface `s` (relative) and water surface `w` holds water (§8.2).
 pub fn is_wet(s: f64, w: Option<f64>) -> bool {
     w.is_some_and(|w| w > s + DRY_EPS)
@@ -499,6 +578,33 @@ mod tests {
         assert_eq!(column_surface(&s, Some(&b), Some((5.0, false)), &lakes, &[&river], xd as f64, zd as f64), Some(9.0));
         assert_eq!(column_surface(&s, Some(&b), Some((5.0, false)), &lakes, &[&river], xd as f64 + 3.1, zd as f64), Some(5.0), "d > hw");
         assert!(is_wet(4.998, Some(5.0)) && !is_wet(4.9995, Some(5.0)) && !is_wet(0.0, None));
+    }
+
+    #[test]
+    fn surface_grid_equals_the_per_column_rule() {
+        let s = TerrainSpec::from_footprint(128.0, 96.0, 4.0).unwrap();
+        let h: Vec<f32> = (0..s.sample_count()).map(|k| ((k % 32) as f32 * 0.7 + (k / 32) as f32 * 0.4) - 4.0).collect();
+        let mut lakes = vec![Lake::new(1, "L", s.sample_xz(20, 12).into(), 12.0)];
+        let (b, _) = bodies_raster(&s, &h, Some(Ocean { surface: 2.0, coverage: OceanCoverage::Mask }), &mut lakes);
+        let mut r = Spline::new(2, SplineKind::Stream, "S", ControlPoint::new(-60.0, -40.0, 9.0));
+        r.points.push(ControlPoint::new(0.0, 10.0, 7.0));
+        r.points.push(ControlPoint { width: Some(14.0), ..ControlPoint::new(60.0, 30.0, 5.0) });
+        let pl = r.polyline_f32();
+        let g = surface_grid(&s, Some(&b), Some((2.0, true)), &lakes, &[&pl]);
+        let mut wet = 0;
+        for j in 0..s.rows {
+            for i in 0..s.columns {
+                let (x, z) = s.sample_xz(i, j);
+                let e = column_surface_pl(&s, Some(&b), Some((2.0, true)), &lakes, &[&pl], x as f64, z as f64);
+                let got = g[(j * s.columns + i) as usize];
+                assert_eq!(e.map(|v| v as f32), (!got.is_nan()).then_some(got), "sample ({i}, {j})");
+                wet += usize::from(is_wet(h[(j * s.columns + i) as usize] as f64, e));
+            }
+        }
+        assert!(wet > 50, "{wet}");
+        assert!(fills_water(&r));
+        r.metadata.insert("fill_water".into(), Value::Bool(false));
+        assert!(!fills_water(&r));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 pub mod camera;
 pub mod pick;
+pub mod water;
 // [wave2:B] begin
 pub mod vegetation;
 // [wave2:B] end

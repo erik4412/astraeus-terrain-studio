@@ -402,6 +402,9 @@ pub fn right_panel(app: &mut EditorApp, ui: &mut egui::Ui) {
             ToolId::Objects => object_props(app, ui),
         }
         ui.add_space(10.0);
+        // [wave2:B] begin
+        egui::CollapsingHeader::new("Vegetation").default_open(false).show(ui, |ui| crate::vegetation_ui::panel(app, ui));
+        // [wave2:B] end
         egui::CollapsingHeader::new("View").default_open(false).show(ui, |ui| view_props(app, ui));
         egui::CollapsingHeader::new("Terrain").default_open(false).show(ui, |ui| terrain_props(app, ui));
         egui::CollapsingHeader::new("History").default_open(false).show(ui, |ui| {

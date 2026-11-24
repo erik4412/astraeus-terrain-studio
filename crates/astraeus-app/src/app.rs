@@ -230,6 +230,9 @@ pub struct EditorApp {
     pub autosaved_state: u64,
     pub status_pf: PointerFrame,
     pub ctx: egui::Context,
+    // [wave2:B] begin
+    pub veg: crate::vegetation_ui::VegState,
+    // [wave2:B] end
     pub pressure: f32,
 }
 
@@ -317,6 +320,9 @@ impl EditorApp {
             autosaved_state: 0,
             status_pf: PointerFrame::default(),
             ctx: cc.egui_ctx.clone(),
+            // [wave2:B] begin
+            veg: Default::default(),
+            // [wave2:B] end
             pressure: 1.0,
         };
         app.refresh_all();

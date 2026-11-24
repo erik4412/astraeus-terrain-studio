@@ -10,6 +10,9 @@ mod panels;
 mod script;
 mod settings;
 mod spline_ui;
+// [wave2:B] begin
+mod vegetation_ui;
+// [wave2:B] end
 mod stats;
 mod theme;
 mod tools;

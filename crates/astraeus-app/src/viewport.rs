@@ -630,6 +630,9 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
     let instances: Vec<MeshInstance> = meshes.iter().map(|(k, m, c)| MeshInstance { key: k, model: *m, color: *c }).collect();
     let range = (app.bounds.lo, app.bounds.hi.max(app.bounds.lo + 1.0));
     let water = app.doc.water_level.map(|w| w + app.doc.spec.origin[1]);
+    // [wave2:B] begin
+    crate::vegetation_ui::prepare(app);
+    // [wave2:B] end
     let recreated = app.renderer.render(
         &app.rs.device,
         &app.rs.queue,

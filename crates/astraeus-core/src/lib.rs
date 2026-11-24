@@ -9,6 +9,7 @@ pub mod heightfield;
 pub mod history;
 pub mod material;
 pub mod noise;
+pub mod objects;
 pub mod ops;
 pub mod spline;
 pub mod stamp;

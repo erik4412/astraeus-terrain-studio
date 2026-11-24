@@ -284,6 +284,13 @@ fn draw_icon(p: &egui::Painter, r: egui::Rect, t: ToolId, col: Color32) {
                 at(0.5 + 0.3 * (y * std::f32::consts::TAU).sin(), y)
             }).collect());
         }
+        ToolId::Spline(SplineKind::Stream) => {
+            line((0..=20).map(|k| {
+                let y = k as f32 / 20.0;
+                at(0.5 + 0.15 * (y * std::f32::consts::TAU * 1.5).sin(), y)
+            }).collect());
+            p.circle_filled(at(0.5, 0.0), 2.0, col);
+        }
         ToolId::Spline(SplineKind::Ridge) => {
             line(vec![at(0.0, 0.9), at(0.5, 0.1), at(1.0, 0.9)]);
             line(vec![at(0.5, 0.1), at(0.5, 0.9)]);

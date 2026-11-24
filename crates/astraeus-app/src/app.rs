@@ -941,15 +941,7 @@ impl EditorApp {
         let mut new_id = 0;
         self.edit(&format!("Import {name}"), |d| {
             new_id = d.alloc_id();
-            d.meshes.push(astraeus_core::MeshObject {
-                id: new_id,
-                name,
-                path: key.clone(),
-                position: [at.x, y, at.z],
-                rotation_deg: [0.0; 3],
-                scale: [1.0; 3],
-                visible: true,
-            });
+            d.meshes.push(astraeus_core::MeshObject::new(new_id, name, key.clone(), [at.x, y, at.z]));
         });
         self.selected_mesh = Some(new_id);
         self.tool = ToolId::Objects;

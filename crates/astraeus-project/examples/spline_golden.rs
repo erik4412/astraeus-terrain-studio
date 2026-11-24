@@ -1,19 +1,27 @@
 //! Writes `spline_golden.json`: golden geometry for the Luau port of the spline model
 //! (`docs/wfgworld-schema.md` §4–§5).
 //!
-//! Eight splines (open road with per-point widths, closed path, river, ridge, valley, custom
-//! flatten, custom raise with a self-intersecting loop, Bézier road with handles). For each:
+//! Schema 1.2. Splines 1–8 are 1.1 data (legacy points, tangent absent: open road with per-point
+//! widths, closed path, river, ridge, valley, custom flatten, custom raise with a self-intersecting
+//! loop, Bézier road with handles) and reproduce the 1.1 golden exactly. Splines 9–15 use 1.2
+//! geometry (§12): linear and corner points with a shoulder and edge material, a manual tangent
+//! next to automatic points (mixed EXPLICIT/AUTO), manual tangents without handles, a stream with
+//! a bank, edge material and per-point depth, a ridge with per-point height, a valley with
+//! per-point depth, and a closed custom loop with collinear manual handles. For each:
 //! the common spline block as written into packages, the sampled polyline `[x, z, y, w]`, the
-//! diagnostics, and the result of applying it alone to one shared 64 × 48 grid at 4 studs with
+//! §5.4 f32 polyline `samples_f32` `[x, z, y, w, depth, height]` (each value the exact f32 as a
+//! JSON double: compare bit for bit after `buffer.writef32`), the component type and version
+//! (minimum-version rule), the diagnostics, and the result of applying it alone to one shared
+//! 64 × 48 grid at 4 studs with
 //! origin x0 = -100, z0 = -60, y0 = 0 (cell (i, j) centre at x0 + (i + 0.5)·4, z0 + (j + 0.5)·4)
 //! and a non-flat input height pattern. Materials: the spline's material replaces the input
-//! index where d ≤ width/2. Protection is zero. All numbers are plain JSON numbers; non-finite
+//! index where d ≤ width/2, and `edge_material` where width/2 < d ≤ width/2 + shoulder/bank. Protection is zero. All numbers are plain JSON numbers; non-finite
 //! values are null. f32 results are printed in their shortest decimal form, so compare with a
 //! tolerance of about 1e-3 studs.
 //!
 //! Usage: cargo run -p astraeus-project --example spline_golden -- <dir>
 
-use astraeus_core::spline::{ControlPoint, Spline, SplineKind, SplineMode, SplineProfile};
+use astraeus_core::spline::{ControlPoint, PointMode, Spline, SplineKind, SplineMode, SplineProfile, Tangent};
 use astraeus_core::{Material, TerrainSpec};
 use astraeus_project::wfg::spline_block;
 use serde_json::{Value, json};
@@ -25,12 +33,18 @@ fn n(x: f32) -> Value {
     format!("{x}").parse::<f64>().map(Value::from).unwrap_or(Value::Null)
 }
 
+/// A 1.1 legacy point (no mode/tangent written).
 fn pt(x: f32, z: f32, y: f32) -> ControlPoint {
-    ControlPoint::new(x, z, y)
+    ControlPoint::legacy(x, z, y)
 }
 
 fn wpt(x: f32, z: f32, y: f32, w: f32) -> ControlPoint {
-    ControlPoint { width: Some(w), ..ControlPoint::new(x, z, y) }
+    ControlPoint { width: Some(w), ..ControlPoint::legacy(x, z, y) }
+}
+
+/// A 1.2 point with a mode and an automatic tangent.
+fn mp(x: f32, z: f32, y: f32, mode: PointMode) -> ControlPoint {
+    ControlPoint { mode, ..ControlPoint::new(x, z, y) }
 }
 
 fn make(id: u64, kind: SplineKind, name: &str, pts: Vec<ControlPoint>) -> Spline {
@@ -93,7 +107,84 @@ fn splines() -> Vec<Spline> {
     ]);
     bez.width = 12.0;
     bez.falloff = 10.0;
-    vec![road, path, river, ridge, valley, flat, raise, bez]
+
+    let mut lin = make(9, SplineKind::Road, "1.2 road: linear and corner points, shoulder, edge material", vec![
+        mp(-90.0, -50.0, 20.0, PointMode::Smooth),
+        mp(-40.0, -20.0, 22.0, PointMode::Linear),
+        mp(0.0, -40.0, 23.0, PointMode::Linear),
+        mp(40.0, 0.0, 25.0, PointMode::Corner),
+        mp(90.0, -30.0, 24.0, PointMode::Smooth),
+        mp(130.0, 20.0, 26.0, PointMode::Smooth),
+    ]);
+    lin.width = 10.0;
+    lin.falloff = 8.0;
+    lin.edge = 4.0;
+    lin.material = Some(Material::Asphalt);
+    lin.edge_material = Some(Material::Ground);
+
+    let mut mixed = make(10, SplineKind::Path, "1.2 path: manual tangent between automatic points", vec![
+        mp(-80.0, 60.0, 24.0, PointMode::Smooth),
+        ControlPoint { tangent: Some(Tangent::Manual), handle_in: Some([-20.0, 0.0, -15.0]), handle_out: Some([20.0, 0.0, 15.0]), ..mp(-30.0, 80.0, 25.0, PointMode::Smooth) },
+        mp(20.0, 60.0, 26.0, PointMode::Smooth),
+        ControlPoint { tangent: Some(Tangent::Manual), handle_in: Some([-10.0, 0.0, 25.0]), handle_out: None, ..mp(60.0, 100.0, 25.0, PointMode::Corner) },
+        mp(100.0, 70.0, 24.0, PointMode::Smooth),
+    ]);
+    mixed.width = 5.0;
+    mixed.falloff = 6.0;
+    mixed.edge = 1.5;
+    mixed.material = Some(Material::Cobblestone);
+
+    let mut manual0 = make(11, SplineKind::Custom, "1.2 custom lower: manual tangents without handles", vec![
+        ControlPoint { tangent: Some(Tangent::Manual), ..mp(-90.0, -10.0, 0.0, PointMode::Smooth) },
+        ControlPoint { tangent: Some(Tangent::Manual), ..mp(-50.0, 30.0, 0.0, PointMode::Smooth) },
+        mp(-10.0, 0.0, 0.0, PointMode::Smooth),
+    ]);
+    manual0.settings.mode = SplineMode::Lower;
+    manual0.width = 12.0;
+    manual0.falloff = 10.0;
+    manual0.depth = 4.0;
+
+    let mut stream = make(12, SplineKind::Stream, "1.2 stream: bank, edge material, per-point depth", vec![
+        ControlPoint { depth: Some(0.5), ..mp(-70.0, 120.0, 22.0, PointMode::Smooth) },
+        ControlPoint { depth: Some(2.0), ..mp(-20.0, 95.0, 20.0, PointMode::Smooth) },
+        ControlPoint { width: Some(9.0), ..mp(30.0, 105.0, 18.5, PointMode::Smooth) },
+        ControlPoint { depth: Some(1.0), ..mp(80.0, 80.0, 17.0, PointMode::Linear) },
+    ]);
+    stream.material = Some(Material::Mud);
+    stream.edge_material = Some(Material::Sand);
+
+    let mut ridge2 = make(13, SplineKind::Ridge, "1.2 ridge: per-point height", vec![
+        ControlPoint { height: Some(2.0), ..mp(-90.0, 0.0, 0.0, PointMode::Smooth) },
+        ControlPoint { height: Some(16.0), ..mp(-40.0, 30.0, 0.0, PointMode::Smooth) },
+        mp(10.0, 10.0, 0.0, PointMode::Smooth),
+    ]);
+    ridge2.width = 14.0;
+    ridge2.falloff = 20.0;
+    ridge2.height = 6.0;
+
+    let mut valley2 = make(14, SplineKind::Valley, "1.2 valley: per-point depth", vec![
+        ControlPoint { depth: Some(12.0), ..mp(0.0, -50.0, 0.0, PointMode::Smooth) },
+        mp(50.0, -20.0, 0.0, PointMode::Corner),
+        ControlPoint { depth: Some(1.0), ..mp(100.0, -50.0, 0.0, PointMode::Smooth) },
+    ]);
+    valley2.width = 10.0;
+    valley2.falloff = 15.0;
+    valley2.depth = 6.0;
+
+    let mut loopc = make(15, SplineKind::Custom, "1.2 closed custom raise: collinear manual handles", vec![
+        mp(50.0, 40.0, 0.0, PointMode::Smooth),
+        mp(100.0, 40.0, 0.0, PointMode::Smooth),
+        mp(100.0, 90.0, 0.0, PointMode::Smooth),
+        mp(50.0, 90.0, 0.0, PointMode::Smooth),
+    ]);
+    loopc.closed = true;
+    loopc.set_handle(0, true, [12.0, 0.0, -8.0]);
+    loopc.set_handle(2, false, [10.0, 0.0, 6.0]);
+    loopc.settings.mode = SplineMode::Raise;
+    loopc.height = 5.0;
+    loopc.width = 8.0;
+    loopc.falloff = 10.0;
+    vec![road, path, river, ridge, valley, flat, raise, bez, lin, mixed, manual0, stream, ridge2, valley2, loopc]
 }
 
 fn main() {
@@ -125,8 +216,10 @@ fn main() {
         out.push(json!({
             "name": s.name,
             "kind": s.kind.slug(),
-            "block": spline_block(&s, spec.origin[1]),
+            "block": spline_block(&s, spec.origin[1], None),
+            "component": { "type": s.component_version().0, "version": s.component_version().1 },
             "samples": samples.iter().map(|q| json!([n(q[0]), n(q[1]), n(q[2]), n(q[3])])).collect::<Vec<_>>(),
+            "samples_f32": s.polyline_f32().iter().map(|q| json!([q.x as f64, q.z as f64, q.y as f64, q.w as f64, q.depth as f64, q.height as f64])).collect::<Vec<_>>(),
             "influence_radius": n(s.influence_radius()),
             "diagnostics": {
                 "issues": d.issues.iter().map(|(i, k)| json!([i, kind(k)])).collect::<Vec<_>>(),
@@ -138,10 +231,13 @@ fn main() {
         }));
     }
     let doc = json!({
-        "schema": "1.1",
+        "schema": "1.2",
         "notes": [
             "Grid cell (i, j) centre: x = origin[0] + (i + 0.5)*spacing, z = origin[2] + (j + 0.5)*spacing; row-major, row 0 = min Z.",
             "samples are [x, z, y, width] of the sampled polyline; y is relative to the datum (origin[1] = 0 here).",
+            "samples_f32 are the 5.4 f32 polyline [x, z, y, width, depth, height]: every value is an exact f32 written as a double; compare bit for bit.",
+            "component is the type and version a 1.2 writer emits (minimum-version rule, section 3). Points without tangent are 1.1 legacy points.",
+            "result.materials also take edge_material where width/2 < d <= width/2 + shoulder (road/path) or bank (river/stream).",
             "diagnostics.issues are [index, kind]; grade and river-uphill indices are polyline segments, tight_bend is a sample index, self_intersection marks both crossing segments.",
             "result.heights apply the spline alone to input_heights with zero protection; result.materials replace the input index where d <= width/2.",
             "tight_bend is checked for road and path only (circumradius of samples k-4, k, k+4 below settings.min_radius).",

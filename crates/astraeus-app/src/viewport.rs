@@ -773,6 +773,7 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
             SplineKind::Road => [0.92, 0.92, 0.95, alpha],
             SplineKind::Path => [0.88, 0.78, 0.58, alpha],
             SplineKind::River => [0.40, 0.75, 1.0, alpha],
+            SplineKind::Stream => [0.45, 0.88, 0.95, alpha],
             SplineKind::Ridge => [0.90, 0.62, 0.42, alpha],
             SplineKind::Valley => [0.55, 0.82, 0.45, alpha],
             SplineKind::Custom => [0.82, 0.58, 0.92, alpha],

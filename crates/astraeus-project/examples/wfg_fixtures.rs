@@ -25,7 +25,9 @@ fn main() {
     road.points.push(ControlPoint::new(40.0, 10.0, 40.0));
     d.splines.push(road);
     let id = d.alloc_id();
-    d.meshes.push(MeshObject { id, name: "Rock".into(), path: "rock.obj".into(), position: [5.0, 50.0, 5.0], rotation_deg: [0.0; 3], scale: [1.0; 3], visible: true });
+    let mut rock = MeshObject::new(id, "Rock", "rock.obj", [5.0, 50.0, 5.0]);
+    rock.uuid = id.to_string();
+    d.meshes.push(rock);
     let comp = d.composite();
     let mats: Vec<u8> = (0..spec.rows)
         .flat_map(|j| {

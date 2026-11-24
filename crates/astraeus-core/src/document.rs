@@ -29,6 +29,7 @@ use crate::material::{self, Material, MaterialRule, NO_OVERRIDE};
 use crate::noise::NoiseParams;
 use crate::spline::{Sample, Spline};
 use crate::tiles::TiledRaster;
+use crate::water::{Lake, OceanCoverage, RobloxSettings, Waterfall};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlendMode {
@@ -121,17 +122,7 @@ pub struct ImportRecord {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MeshObject {
-    pub id: u64,
-    pub name: String,
-    /// Path to the source OBJ file, as chosen by the user.
-    pub path: String,
-    pub position: [f32; 3],
-    pub rotation_deg: [f32; 3],
-    pub scale: [f32; 3],
-    pub visible: bool,
-}
+pub use crate::objects::MeshObject;
 
 #[derive(Clone, Debug)]
 pub struct Document {
@@ -147,8 +138,13 @@ pub struct Document {
     pub material_rules: Vec<MaterialRule>,
     pub default_material: Material,
     pub meshes: Vec<MeshObject>,
-    /// Water level relative to the datum (export metadata and preview only).
+    /// Ocean level relative to the datum (`water.level`), and how far it reaches.
     pub water_level: Option<f32>,
+    pub ocean_coverage: OceanCoverage,
+    pub lakes: Vec<Lake>,
+    pub waterfalls: Vec<Waterfall>,
+    /// `roblox.terrain_settings` (written only when set).
+    pub roblox_settings: Option<RobloxSettings>,
     pub next_id: u64,
     /// Stable identity used by exports (Worldforger packages, generated Luau).
     pub project_id: String,
@@ -197,6 +193,10 @@ impl Document {
             default_material: Material::Grass,
             meshes: vec![],
             water_level: None,
+            ocean_coverage: OceanCoverage::Mask,
+            lakes: vec![],
+            waterfalls: vec![],
+            roblox_settings: None,
             next_id: 1,
             project_id: new_project_id(),
             export_revision: 0,
@@ -458,7 +458,7 @@ impl Document {
         let w = rect.width() as usize;
         // Spline materials (later splines win) sit between painted overrides and rules.
         let mut spl: Option<Vec<u8>> = None;
-        for sp in self.splines.iter().filter(|s| s.enabled && s.material.is_some()) {
+        for sp in self.splines.iter().filter(|s| s.enabled && s.paints()) {
             if sp.bounds(&s).is_none_or(|b| b.intersect(rect).is_empty()) {
                 continue;
             }

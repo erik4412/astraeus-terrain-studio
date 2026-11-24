@@ -170,7 +170,7 @@ pub fn hydraulic(
     for b in &mut brush {
         b.2 /= bsum;
     }
-    let mut rng = Rng(p.seed as u64 * 0x9E37_79B9_7F4A_7C15 + 1);
+    let mut rng = Rng((p.seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
     let gradient = |h: &[f32], x: f32, y: f32| -> (f32, f32, f32) {
         let (ix, iy) = (x as usize, y as usize);
         let (u, v) = (x - ix as f32, y - iy as f32);

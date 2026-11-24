@@ -1,19 +1,23 @@
-//! Editable splines (road, path, river, ridge, valley, custom), evaluated as
+//! Editable splines (road, path, river, stream, ridge, valley, custom), evaluated as
 //! terrain modifiers on top of the layer stack (document order). The geometry
-//! and cross-sections are specified in `docs/wfgworld-schema.md` §4–§5, and the
-//! Luau port in WorldForger must match them.
+//! and cross-sections are specified in `docs/wfgworld-schema.md` §4–§5 (schema 1.2),
+//! and the Luau port in WorldForger must match them.
 //!
-//! Curve: each segment is a cubic Bézier when both its end points carry the
-//! facing handle, otherwise uniform Catmull-Rom (end neighbours clamped when
-//! open, wrapped when closed). Steps per segment: `clamp(ceil(chord/2), 1, 4000)`;
-//! elevation and width are linear in t. Math is done in f64; samples are stored as f32.
+//! Curve (§5.1): each point has a `mode` (smooth, linear, corner) and a `tangent`
+//! (auto, manual, or absent = 1.1 legacy). Each segment end gets a facing control
+//! (AUTO, EXPLICIT(v), LEGACY(v)) and a fixed table picks a straight line, a cubic
+//! Bézier or uniform Catmull-Rom (end neighbours clamped when open, wrapped when
+//! closed). 1.1 data reproduces 1.1 geometry bit for bit. Steps per segment:
+//! `clamp(ceil(chord/2), 1, 4000)`; elevation, width, depth and height are linear in t.
+//! Math is done in f64; samples are stored as f32 (the §5.4 f32 polyline).
 //!
-//! Effect at distance d from the nearest polyline point (y, hw = width/2 there):
-//!   w(d) = 1 for d ≤ hw, then smooth `1 − smoothstep(t)` or linear `max(0, 1 − t)`
-//!   with t = (d − hw) / max(falloff, 0.001).
-//!   road, path:  h' = h + (y − h)·w          river: target = y − depth·(1 − (d/hw)²) for d ≤ hw,
-//!   ridge:       h' = h + height·w                    else y;  h' = h + min(0, target − h)·w
-//!   valley:      h' = h − depth·w            custom: raise / lower / flatten as above
+//! Effect at distance d from the nearest polyline point (y, hw = width/2, e = edge width,
+//! dp = depth, ht = height there):
+//!   w(d) = 1 for d ≤ hw + e, then smooth `1 − smoothstep(t)` or linear `max(0, 1 − t)`
+//!   with t = (d − hw − e) / max(falloff, 0.001).
+//!   road, path:  h' = h + (y − h)·w          river, stream: target = y − dp·(1 − (d/hw)²) for d ≤ hw,
+//!   ridge:       h' = h + ht·w                        else y;  h' = h + min(0, target − h)·w
+//!   valley:      h' = h − dp·w               custom: raise / lower / flatten as above
 //!   Editor protection scales the change by (1 − protection).
 
 use std::collections::BTreeMap;
@@ -32,8 +36,8 @@ pub const VOXEL_BUDGET: u64 = 64_000_000;
 /// Self-intersection is only checked up to this many polyline segments (O(n²)).
 const SELF_INTERSECT_MAX_SEGMENTS: usize = 4000;
 
-/// One polyline sample: x, z, y (relative to the datum), width.
-pub type Sample = [f32; 4];
+/// One polyline sample: x, z, y (relative to the datum), width, depth, height.
+pub type Sample = [f32; 6];
 
 /// One f32 polyline sample (§5.4): position, profile elevation, width, depth and height, each
 /// rounded to f32 from the f64 evaluation. Consumers that must match WorldForger bit for bit
@@ -48,6 +52,50 @@ pub struct SampleF32 {
     pub height: f32,
 }
 
+/// Point mode (§4, §5.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointMode {
+    #[default]
+    Smooth,
+    Linear,
+    Corner,
+}
+
+impl PointMode {
+    pub const ALL: [PointMode; 3] = [PointMode::Smooth, PointMode::Linear, PointMode::Corner];
+    pub fn label(self) -> &'static str {
+        match self {
+            PointMode::Smooth => "Smooth",
+            PointMode::Linear => "Linear",
+            PointMode::Corner => "Corner",
+        }
+    }
+    pub fn slug(self) -> &'static str {
+        match self {
+            PointMode::Smooth => "smooth",
+            PointMode::Linear => "linear",
+            PointMode::Corner => "corner",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.slug() == s)
+    }
+}
+
+/// Tangent source. `None` on a point means 1.1 legacy data (handles used only when both facing
+/// handles of a segment exist).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tangent {
+    Auto,
+    Manual,
+}
+
+fn is_smooth(m: &PointMode) -> bool {
+    *m == PointMode::Smooth
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlPoint {
     pub x: f32,
@@ -56,16 +104,32 @@ pub struct ControlPoint {
     /// Overrides the spline width at this point; interpolated linearly along the curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f32>,
-    /// Offsets (x, y, z) from the point. Both facing handles make a segment a cubic Bézier in x/z.
+    /// Override of the spline depth / height at this point (interpolated like width).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    /// Offsets (x, y, z) from the point; only x and z affect geometry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle_in: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle_out: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "is_smooth")]
+    pub mode: PointMode,
+    /// None = 1.1 legacy point (project files before format 5 and 1.1 packages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent: Option<Tangent>,
 }
 
 impl ControlPoint {
+    /// A smooth point with automatic tangent (schema 1.2).
     pub fn new(x: f32, z: f32, y: f32) -> Self {
-        Self { x, z, y, width: None, handle_in: None, handle_out: None }
+        Self { x, z, y, width: None, depth: None, height: None, handle_in: None, handle_out: None, mode: PointMode::Smooth, tangent: Some(Tangent::Auto) }
+    }
+
+    /// A 1.1 legacy point (tangent absent).
+    pub fn legacy(x: f32, z: f32, y: f32) -> Self {
+        Self { tangent: None, ..Self::new(x, z, y) }
     }
 }
 
@@ -74,19 +138,21 @@ pub enum SplineKind {
     Road,
     Path,
     River,
+    Stream,
     Ridge,
     Valley,
     Custom,
 }
 
 impl SplineKind {
-    pub const ALL: [SplineKind; 6] = [SplineKind::Road, SplineKind::Path, SplineKind::River, SplineKind::Ridge, SplineKind::Valley, SplineKind::Custom];
+    pub const ALL: [SplineKind; 7] = [SplineKind::Road, SplineKind::Path, SplineKind::River, SplineKind::Stream, SplineKind::Ridge, SplineKind::Valley, SplineKind::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             SplineKind::Road => "Road",
             SplineKind::Path => "Path",
             SplineKind::River => "River",
+            SplineKind::Stream => "Stream",
             SplineKind::Ridge => "Ridge",
             SplineKind::Valley => "Valley",
             SplineKind::Custom => "Custom",
@@ -99,6 +165,7 @@ impl SplineKind {
             SplineKind::Road => "road",
             SplineKind::Path => "path",
             SplineKind::River => "river",
+            SplineKind::Stream => "stream",
             SplineKind::Ridge => "ridge",
             SplineKind::Valley => "valley",
             SplineKind::Custom => "custom",
@@ -109,15 +176,25 @@ impl SplineKind {
         Self::ALL.into_iter().find(|k| k.slug() == s)
     }
 
-    /// Package component type and schema version (schema §4).
+    /// Package component type and its 1.1-compatible version (schema §4). A spline that uses
+    /// 1.2 geometry is written one version higher ([`Spline::component_version`]).
     pub fn component(self) -> (&'static str, u32) {
         match self {
             SplineKind::Road => ("path.road", 2),
             SplineKind::Path => ("path.trail", 1),
             SplineKind::River => ("water.river", 2),
+            SplineKind::Stream => ("water.stream", 1),
             SplineKind::Ridge => ("terrain.ridge", 1),
             SplineKind::Valley => ("terrain.valley", 1),
             SplineKind::Custom => ("terrain.modifier", 1),
+        }
+    }
+
+    /// Newest component version of this kind (what a 1.2 reader accepts).
+    pub fn max_version(self) -> u32 {
+        match self {
+            SplineKind::Stream => 1,
+            k => k.component().1 + 1,
         }
     }
 
@@ -126,16 +203,32 @@ impl SplineKind {
         matches!(self, SplineKind::Road | SplineKind::Path)
     }
 
+    /// Rivers and streams: carve-only beds, flow from first to last point, never closed, fill water.
+    pub fn is_water(self) -> bool {
+        matches!(self, SplineKind::River | SplineKind::Stream)
+    }
+
+    /// Whether the kind has an edge width (`shoulder` for road/path, `bank` for river/stream).
+    pub fn has_edge(self) -> bool {
+        self.grades() || self.is_water()
+    }
+
     /// Default (width, falloff, depth, height) for a new spline of this kind.
     pub fn defaults(self) -> (f32, f32, f32, f32) {
         match self {
             SplineKind::Road => (16.0, 12.0, 0.0, 0.0),
             SplineKind::Path => (4.0, 6.0, 0.0, 0.0),
             SplineKind::River => (24.0, 16.0, 6.0, 0.0),
+            SplineKind::Stream => (6.0, 4.0, 1.5, 0.0),
             SplineKind::Ridge => (24.0, 40.0, 0.0, 20.0),
             SplineKind::Valley => (24.0, 40.0, 15.0, 0.0),
             SplineKind::Custom => (24.0, 24.0, 10.0, 10.0),
         }
+    }
+
+    /// Default edge width (shoulder / bank) for a new spline.
+    pub fn default_edge(self) -> f32 {
+        if self == SplineKind::Stream { 2.0 } else { 0.0 }
     }
 }
 
@@ -193,6 +286,14 @@ impl Default for SplineSettings {
     }
 }
 
+/// The export revision that last wrote a spline's content, and the content hash it had then
+/// (keeps `ownership.source_revision`, and so the fingerprint, stable across unchanged exports).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRevision {
+    pub revision: u64,
+    pub content_crc: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Spline {
     /// Editor-internal numeric id (history, selection). Not exported.
@@ -208,11 +309,16 @@ pub struct Spline {
     pub falloff: f32,
     pub depth: f32,
     pub height: f32,
+    /// Edge width: `shoulder` (road, path) or `bank` (river, stream); ignored for other kinds.
+    pub edge: f32,
     pub profile: SplineProfile,
     pub material: Option<Material>,
+    /// Material of the shoulder / bank zone (hw < d ≤ hw + edge).
+    pub edge_material: Option<Material>,
     pub seed: u64,
     pub settings: SplineSettings,
     pub metadata: Map<String, Value>,
+    pub source: SourceRevision,
 }
 
 /// Project-file representation: accepts the current format and the pre-0.4 one, where
@@ -237,15 +343,21 @@ struct SplineRepr {
     #[serde(default)]
     height: Option<f32>,
     #[serde(default)]
+    edge: f32,
+    #[serde(default)]
     profile: Option<SplineProfile>,
     #[serde(default)]
     material: Option<Material>,
+    #[serde(default)]
+    edge_material: Option<Material>,
     #[serde(default)]
     seed: u64,
     #[serde(default)]
     settings: Option<SplineSettings>,
     #[serde(default)]
     metadata: Map<String, Value>,
+    #[serde(default)]
+    source: SourceRevision,
 }
 
 impl<'de> Deserialize<'de> for Spline {
@@ -265,11 +377,14 @@ impl<'de> Deserialize<'de> for Spline {
             falloff: 0.0,
             depth: 0.0,
             height: 0.0,
+            edge: r.edge,
             profile: r.profile.unwrap_or_default(),
             material: r.material,
+            edge_material: r.edge_material,
             seed: r.seed,
             settings: r.settings.unwrap_or_default(),
             metadata: r.metadata,
+            source: r.source,
         };
         match &r.kind {
             Value::String(s) => sp.kind = SplineKind::from_slug(&s.to_lowercase()).ok_or_else(|| bad("unknown spline kind"))?,
@@ -339,8 +454,12 @@ pub struct Diagnostics {
     /// Polyline segment (or sample, for bends) indices with an issue.
     pub issues: Vec<(usize, IssueKind)>,
     pub max_grade_pct: f32,
+    /// Mean absolute grade over the length (roads/paths: the ride; rivers: the fall).
+    pub mean_grade_pct: f32,
     pub min_radius: f32,
     pub length: f32,
+    /// Total drop from the first to the last sample (positive = downhill).
+    pub drop: f32,
     /// Control points outside the terrain footprint.
     pub outside: Vec<usize>,
     pub voxel_columns: u64,
@@ -361,6 +480,51 @@ fn smoothstep(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Facing control of a segment end (§5.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Facing {
+    Auto,
+    Explicit(f64, f64),
+    Legacy(f64, f64),
+}
+
+fn facing(p: &ControlPoint, h: Option<[f32; 3]>) -> Facing {
+    let v = |h: Option<[f32; 3]>| h.map_or((0.0, 0.0), |h| (h[0] as f64, h[2] as f64));
+    match (p.mode, p.tangent) {
+        (PointMode::Linear, _) => Facing::Explicit(0.0, 0.0),
+        (_, Some(Tangent::Manual)) => {
+            let (x, z) = v(h);
+            Facing::Explicit(x, z)
+        }
+        (PointMode::Corner, _) => Facing::Explicit(0.0, 0.0),
+        (PointMode::Smooth, Some(Tangent::Auto)) => Facing::Auto,
+        (PointMode::Smooth, None) => match h {
+            Some(_) => {
+                let (x, z) = v(h);
+                Facing::Legacy(x, z)
+            }
+            None => Facing::Auto,
+        },
+    }
+}
+
+/// Per-segment curve.
+enum Curve {
+    Line,
+    Bezier([f64; 2], [f64; 2]),
+    CatmullRom,
+}
+
+/// One cross-section query result: distance and interpolated y, width, depth, height.
+#[derive(Clone, Copy)]
+struct Near {
+    d: f32,
+    y: f32,
+    w: f32,
+    dp: f32,
+    ht: f32,
+}
+
 impl Spline {
     /// A new spline with kind defaults, a fresh uuid and one point.
     pub fn new(id: u64, kind: SplineKind, name: impl Into<String>, first: ControlPoint) -> Self {
@@ -377,11 +541,14 @@ impl Spline {
             falloff,
             depth,
             height,
+            edge: kind.default_edge(),
             profile: SplineProfile::Smooth,
             material: None,
+            edge_material: None,
             seed: 0,
             settings: SplineSettings::default(),
             metadata: Map::new(),
+            source: SourceRevision::default(),
         }
     }
 
@@ -393,15 +560,24 @@ impl Spline {
         if self.uuid.is_empty() || self.uuid.len() > 64 {
             return Err("spline identity must be 1–64 characters".into());
         }
-        for p in &self.points {
-            let h = p.handle_in.iter().chain(p.handle_out.iter()).flatten();
-            if ![p.x, p.y, p.z].into_iter().chain(h.copied()).all(ok) || p.width.is_some_and(|w| !(w.is_finite() && (0.0..=4096.0).contains(&w))) {
-                return Err("control point values must be finite, within ±1,000,000, and widths 0–4096".into());
-            }
+        if self.name.chars().count() > 80 {
+            return Err("names are at most 80 characters".into());
         }
         let range = |v: f32, hi: f32| v.is_finite() && (0.0..=hi).contains(&v);
+        for p in &self.points {
+            let h = p.handle_in.iter().chain(p.handle_out.iter()).flatten();
+            if ![p.x, p.y, p.z].into_iter().chain(h.copied()).all(ok) || p.width.is_some_and(|w| !range(w, 4096.0)) {
+                return Err("control point values must be finite, within ±1,000,000, and widths 0–4096".into());
+            }
+            if p.depth.is_some_and(|v| !range(v, 1000.0)) || p.height.is_some_and(|v| !range(v, 1000.0)) {
+                return Err("point depth and height must be 0–1000 studs".into());
+            }
+        }
         if !(self.width.is_finite() && self.width > 0.0 && self.width <= 4096.0 && range(self.falloff, 4096.0)) {
             return Err("width must be 0–4096 studs and falloff 0–4096 studs".into());
+        }
+        if !range(self.edge, 4096.0) {
+            return Err("shoulder / bank width must be 0–4096 studs".into());
         }
         if !range(self.depth, 1000.0) || !range(self.height, 1000.0) {
             return Err("depth and height must be 0–1000 studs".into());
@@ -412,38 +588,73 @@ impl Spline {
         Ok(())
     }
 
-    /// Closed curves wrap the Catmull-Rom neighbours; rivers are never closed and a closed curve needs 3 points.
+    /// Closed curves wrap the Catmull-Rom neighbours; rivers and streams are never closed and a closed curve needs 3 points.
     pub fn is_closed(&self) -> bool {
-        self.closed && self.kind != SplineKind::River && self.points.len() >= 3
+        self.closed && !self.kind.is_water() && self.points.len() >= 3
     }
 
     pub fn point_width(&self, p: &ControlPoint) -> f32 {
         p.width.unwrap_or(self.width)
     }
 
+    /// Effective edge width: shoulder/bank for road, path, river, stream; 0 otherwise.
+    pub fn edge_width(&self) -> f32 {
+        if self.kind.has_edge() { self.edge } else { 0.0 }
+    }
+
     /// Distance from the centreline beyond which the spline has no effect.
     pub fn influence_radius(&self) -> f32 {
         let w = self.points.iter().map(|p| self.point_width(p)).fold(self.width, f32::max);
-        w * 0.5 + self.falloff
+        w * 0.5 + self.edge_width() + self.falloff
     }
 
-    /// Sampled centreline (x, z, y, width). See the module docs for the exact rules.
+    /// Whether the spline uses a geometry-affecting 1.2 field (§3 minimum-version rule): a point
+    /// mode other than smooth, a manual tangent without both handles, a per-point depth/height,
+    /// or an edge width > 0. Also true when the 1.2 curve differs from what a 1.1 reader draws
+    /// from the same points (for example a manual handle next to an automatic point).
+    pub fn uses_12_geometry(&self) -> bool {
+        let textual = self.edge_width() > 0.0
+            || self.points.iter().any(|p| {
+                p.mode != PointMode::Smooth || (p.tangent == Some(Tangent::Manual) && (p.handle_in.is_none() || p.handle_out.is_none())) || p.depth.is_some() || p.height.is_some()
+            });
+        textual || {
+            let mut legacy = self.clone();
+            for p in &mut legacy.points {
+                p.mode = PointMode::Smooth;
+                p.tangent = None;
+            }
+            legacy.polyline() != self.polyline()
+        }
+    }
+
+    /// Component type and version this spline is written at (§3 minimum-version rule).
+    pub fn component_version(&self) -> (&'static str, u32) {
+        let (t, v) = self.kind.component();
+        if self.kind != SplineKind::Stream && self.uses_12_geometry() { (t, v + 1) } else { (t, v) }
+    }
+
+    /// Sampled centreline (x, z, y, width, depth, height). See the module docs for the exact rules.
     pub fn polyline(&self) -> Vec<Sample> {
         self.polyline_segments().0
     }
 
-    /// The §5.4 f32 polyline: same sampling as [`Spline::polyline`], with depth and height.
+    /// The §5.4 f32 polyline: identical to [`Spline::polyline`] (control points are stored as f32).
     pub fn polyline_f32(&self) -> Vec<SampleF32> {
-        self.polyline().into_iter().map(|q| SampleF32 { x: q[0], z: q[1], y: q[2], w: q[3], depth: self.depth, height: self.height }).collect()
+        self.polyline().into_iter().map(|q| SampleF32 { x: q[0], z: q[1], y: q[2], w: q[3], depth: q[4], height: q[5] }).collect()
     }
 
     /// The polyline plus, for each polyline segment, the control segment (index of its first point) it lies on.
     pub fn polyline_segments(&self) -> (Vec<Sample>, Vec<usize>) {
         let p = &self.points;
         let n = p.len();
+        let vals = |q: &ControlPoint| [q.y as f64, self.point_width(q) as f64, q.depth.unwrap_or(self.depth) as f64, q.height.unwrap_or(self.height) as f64];
+        let emit = |q: &ControlPoint| {
+            let v = vals(q);
+            [q.x, q.z, v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32]
+        };
         match n {
             0 => return (vec![], vec![]),
-            1 => return (vec![[p[0].x, p[0].z, p[0].y, self.point_width(&p[0])]], vec![]),
+            1 => return (vec![emit(&p[0])], vec![]),
             _ => {}
         }
         let closed = self.is_closed();
@@ -451,39 +662,55 @@ impl Spline {
         let at = |k: isize| -> usize { if closed { k.rem_euclid(n as isize) as usize } else { k.clamp(0, n as isize - 1) as usize } };
         let mut out: Vec<Sample> = Vec::new();
         let mut seg: Vec<usize> = Vec::new();
-        out.push([p[0].x, p[0].z, p[0].y, self.point_width(&p[0])]);
+        out.push(emit(&p[0]));
         for k in 0..segs as isize {
             let (q0, a, b, q3) = (&p[at(k - 1)], &p[at(k)], &p[at(k + 1)], &p[at(k + 2)]);
             let (ax, az, bx, bz) = (a.x as f64, a.z as f64, b.x as f64, b.z as f64);
+            let (p0x, p0z, p3x, p3z) = (q0.x as f64, q0.z as f64, q3.x as f64, q3.z as f64);
             let chord = ((bx - ax).powi(2) + (bz - az).powi(2)).sqrt();
             let steps = ((chord / 2.0).ceil() as usize).clamp(1, 4000);
-            let bez = match (a.handle_out, b.handle_in) {
-                (Some(o), Some(i)) => Some(([ax + o[0] as f64, az + o[2] as f64], [bx + i[0] as f64, bz + i[2] as f64])),
-                _ => None,
+            let (fo, fi) = (facing(a, a.handle_out), facing(b, b.handle_in));
+            let fixed = |f: Facing| match f {
+                Facing::Explicit(x, z) | Facing::Legacy(x, z) => Some((x, z)),
+                Facing::Auto => None,
             };
-            let (wa, wb) = (self.point_width(a) as f64, self.point_width(b) as f64);
+            let curve = if a.mode == PointMode::Linear && b.mode == PointMode::Linear {
+                Curve::Line
+            } else {
+                match (fo, fi) {
+                    (Facing::Auto, Facing::Auto) | (Facing::Auto, Facing::Legacy(..)) | (Facing::Legacy(..), Facing::Auto) => Curve::CatmullRom,
+                    _ => {
+                        // Both fixed, or one EXPLICIT and the other AUTO (replaced by its Catmull-Rom control).
+                        let (ox, oz) = fixed(fo).unwrap_or(((bx - p0x) / 6.0, (bz - p0z) / 6.0));
+                        let (ix, iz) = fixed(fi).unwrap_or((-(p3x - ax) / 6.0, -(p3z - az) / 6.0));
+                        Curve::Bezier([ax + ox, az + oz], [bx + ix, bz + iz])
+                    }
+                }
+            };
+            let (va, vb) = (vals(a), vals(b));
             for s in 1..=steps {
                 seg.push(k as usize);
                 if s == steps {
-                    out.push([b.x, b.z, b.y, wb as f32]);
+                    out.push(emit(b));
                     break;
                 }
                 let t = s as f64 / steps as f64;
-                let (x, z) = match bez {
-                    Some((c1, c2)) => {
+                let (x, z) = match curve {
+                    Curve::Line => (ax + (bx - ax) * t, az + (bz - az) * t),
+                    Curve::Bezier(c1, c2) => {
                         let u = 1.0 - t;
                         let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
                         (k0 * ax + k1 * c1[0] + k2 * c2[0] + k3 * bx, k0 * az + k1 * c1[1] + k2 * c2[1] + k3 * bz)
                     }
-                    None => {
+                    Curve::CatmullRom => {
                         let cr = |p0: f64, p1: f64, p2: f64, p3: f64| {
                             0.5 * (2.0 * p1 + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t)
                         };
-                        (cr(q0.x as f64, ax, bx, q3.x as f64), cr(q0.z as f64, az, bz, q3.z as f64))
+                        (cr(p0x, ax, bx, p3x), cr(p0z, az, bz, p3z))
                     }
                 };
-                let y = a.y as f64 + (b.y as f64 - a.y as f64) * t;
-                out.push([x as f32, z as f32, y as f32, (wa + (wb - wa) * t) as f32]);
+                let l = |i: usize| (va[i] + (vb[i] - va[i]) * t) as f32;
+                out.push([x as f32, z as f32, l(0), l(1), l(2), l(3)]);
             }
         }
         (out, seg)
@@ -494,10 +721,17 @@ impl Spline {
         if self.points.len() < 2 {
             return None;
         }
-        let pl = self.polyline();
+        self.bounds_of(spec, &self.polyline())
+    }
+
+    /// [`Spline::bounds`] from an already sampled polyline.
+    pub fn bounds_of(&self, spec: &TerrainSpec, pl: &[Sample]) -> Option<Rect> {
+        if pl.len() < 2 {
+            return None;
+        }
         let r = self.influence_radius() + spec.spacing;
         let (mut x0, mut z0, mut x1, mut z1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for q in &pl {
+        for q in pl {
             x0 = x0.min(q[0]);
             x1 = x1.max(q[0]);
             z0 = z0.min(q[1]);
@@ -506,11 +740,11 @@ impl Spline {
         Some(world_rect(spec, x0 - r, z0 - r, x1 + r, z1 + r))
     }
 
-    /// Nearest polyline point per sample of `rect`: (distance, y, width). Distance is infinite out of reach.
-    fn nearest(&self, spec: &TerrainSpec, rect: Rect, samples: &[Sample]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    /// Nearest polyline point per sample of `rect`. Distance is infinite out of reach.
+    fn nearest(&self, spec: &TerrainSpec, rect: Rect, samples: &[Sample]) -> Vec<Near> {
         let w = rect.width() as usize;
         let n = w * rect.height() as usize;
-        let (mut bd, mut by, mut bw) = (vec![f32::INFINITY; n], vec![0.0f32; n], vec![0.0f32; n]);
+        let mut best = vec![Near { d: f32::INFINITY, y: 0.0, w: 0.0, dp: 0.0, ht: 0.0 }; n];
         let reach = self.influence_radius();
         for s in samples.windows(2) {
             let (a, b) = (s[0], s[1]);
@@ -528,35 +762,35 @@ impl Spline {
                     let t = if l2 > 0.0 { (((x - ax) * ex + (z - az) * ez) / l2).clamp(0.0, 1.0) } else { 0.0 };
                     let d = ((x - (ax + ex * t)).powi(2) + (z - (az + ez * t)).powi(2)).sqrt() as f32;
                     let k = (j - rect.y0) as usize * w + (i - rect.x0) as usize;
-                    if d < bd[k] {
-                        bd[k] = d;
-                        by[k] = (a[2] as f64 + (b[2] as f64 - a[2] as f64) * t) as f32;
-                        bw[k] = (a[3] as f64 + (b[3] as f64 - a[3] as f64) * t) as f32;
+                    if d < best[k].d {
+                        let l = |c: usize| (a[c] as f64 + (b[c] as f64 - a[c] as f64) * t) as f32;
+                        best[k] = Near { d, y: l(2), w: l(3), dp: l(4), ht: l(5) };
                     }
                 }
             }
         }
-        (bd, by, bw)
+        best
     }
 
     fn weight(&self, d: f64, hw: f64) -> f64 {
-        if d <= hw {
+        let full = hw + self.edge_width() as f64;
+        if d <= full {
             return 1.0;
         }
-        let t = (d - hw) / (self.falloff as f64).max(0.001);
+        let t = (d - full) / (self.falloff as f64).max(0.001);
         match self.profile {
             SplineProfile::Smooth => 1.0 - smoothstep(t),
             SplineProfile::Linear => (1.0 - t).max(0.0),
         }
     }
 
-    /// New height for current height `h`, profile elevation `y`, distance `d` and half-width `hw`.
-    fn effect(&self, h: f64, y: f64, d: f64, hw: f64) -> f64 {
+    /// New height for current height `h`, profile elevation `y`, distance `d`, half-width `hw`,
+    /// depth `depth` and height `height` at the nearest point.
+    fn effect(&self, h: f64, y: f64, d: f64, hw: f64, depth: f64, height: f64) -> f64 {
         let w = self.weight(d, hw);
-        let (depth, height) = (self.depth as f64, self.height as f64);
         match self.kind {
             SplineKind::Road | SplineKind::Path => h + (y - h) * w,
-            SplineKind::River => {
+            SplineKind::River | SplineKind::Stream => {
                 let target = if d <= hw && hw > 0.0 { y - depth * (1.0 - (d / hw).powi(2)) } else { y };
                 h + (target - h).min(0.0) * w
             }
@@ -575,45 +809,60 @@ impl Spline {
         if samples.len() < 2 || rect.is_empty() {
             return;
         }
-        let (bd, by, bw) = self.nearest(spec, rect, samples);
+        let near = self.nearest(spec, rect, samples);
         let reach = self.influence_radius();
-        for k in 0..bd.len() {
-            if bd[k] > reach {
+        for (k, q) in near.iter().enumerate() {
+            if q.d > reach {
                 continue;
             }
             let keep = 1.0 - protect[k].clamp(0.0, 1.0) as f64;
             let h = heights[k] as f64;
-            let new = self.effect(h, by[k] as f64, bd[k] as f64, bw[k] as f64 * 0.5);
+            let new = self.effect(h, q.y as f64, q.d as f64, q.w as f64 * 0.5, q.dp as f64, q.ht as f64);
             heights[k] = (h + (new - h) * keep) as f32;
         }
     }
 
-    /// Sets `out` (material indices over `rect`) to this spline's material where d ≤ width/2.
+    /// Writes this spline's materials into `out` (material indices over `rect`): `material` where
+    /// d ≤ width/2, `edge_material` where width/2 < d ≤ width/2 + edge.
     pub fn paint_material(&self, spec: &TerrainSpec, rect: Rect, out: &mut [u8], samples: &[Sample]) {
-        let Some(m) = self.material else { return };
-        if samples.len() < 2 || rect.is_empty() {
+        let edge = self.edge_width();
+        let edge_m = self.edge_material.filter(|_| edge > 0.0);
+        if (self.material.is_none() && edge_m.is_none()) || samples.len() < 2 || rect.is_empty() {
             return;
         }
-        let (bd, _, bw) = self.nearest(spec, rect, samples);
-        for k in 0..bd.len() {
-            if bd[k] <= bw[k] * 0.5 {
+        for (k, q) in self.nearest(spec, rect, samples).iter().enumerate() {
+            let hw = q.w * 0.5;
+            if q.d <= hw {
+                if let Some(m) = self.material {
+                    out[k] = m.index();
+                }
+            } else if q.d <= hw + edge
+                && let Some(m) = edge_m
+            {
                 out[k] = m.index();
             }
         }
+    }
+
+    /// Whether the spline paints any material.
+    pub fn paints(&self) -> bool {
+        self.material.is_some() || (self.edge_material.is_some() && self.edge_width() > 0.0)
     }
 
     pub fn diagnostics(&self, spec: Option<&TerrainSpec>) -> Diagnostics {
         self.diagnostics_for(&self.polyline(), spec)
     }
 
-    /// Diagnostics (schema §5.5) from an already sampled polyline.
+    /// Diagnostics (schema §5.7) from an already sampled polyline.
     pub fn diagnostics_for(&self, pl: &[Sample], spec: Option<&TerrainSpec>) -> Diagnostics {
         let mut d = Diagnostics { min_radius: f32::INFINITY, ..Default::default() };
         let grades = self.kind.grades();
+        let mut climb = 0.0f32;
         for (s, w) in pl.windows(2).enumerate() {
             let run = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
             d.length += run;
             let rise = w[1][2] - w[0][2];
+            climb += rise.abs();
             if run > 1e-3 {
                 let g = rise.abs() / run * 100.0;
                 d.max_grade_pct = d.max_grade_pct.max(g);
@@ -621,10 +870,14 @@ impl Spline {
                     d.issues.push((s, IssueKind::SteepGrade));
                 }
             }
-            if self.kind == SplineKind::River && rise > 1e-3 {
+            if self.kind.is_water() && rise > 1e-3 {
                 d.issues.push((s, IssueKind::Uphill));
             }
         }
+        if let (Some(a), Some(b)) = (pl.first(), pl.last()) {
+            d.drop = a[2] - b[2];
+        }
+        d.mean_grade_pct = if d.length > 1e-3 { climb / d.length * 100.0 } else { 0.0 };
         // Turning radius from the circumcircle of samples 4 apart (road and path).
         let gap = 4;
         if pl.len() > 2 * gap {
@@ -679,7 +932,9 @@ impl Spline {
             lo = lo.min(p.y);
             hi = hi.max(p.y);
         }
-        let span = if self.points.is_empty() { 0.0 } else { (hi - lo) as f64 } + self.depth as f64 + self.height as f64;
+        let deepest = self.points.iter().filter_map(|p| p.depth).fold(self.depth, f32::max);
+        let highest = self.points.iter().filter_map(|p| p.height).fold(self.height, f32::max);
+        let span = if self.points.is_empty() { 0.0 } else { (hi - lo) as f64 } + deepest as f64 + highest as f64;
         d.voxel_columns = (area / 16.0).ceil() as u64;
         d.voxel_layers = ((span / 4.0).ceil() as u64).max(1);
         d.voxel_budget_exceeded = d.voxel_columns.saturating_mul(d.voxel_layers) > VOXEL_BUDGET;
@@ -698,6 +953,41 @@ impl Spline {
     pub fn make_downhill(&mut self) {
         for k in 1..self.points.len() {
             self.points[k].y = self.points[k].y.min(self.points[k - 1].y);
+        }
+    }
+
+    /// Downhill correction for rivers and streams: make the profile monotone (as
+    /// [`Spline::make_downhill`]) and then enforce at least `min_fall` studs of drop per
+    /// control segment where the total fall allows it, never raising any point.
+    pub fn correct_downhill(&mut self, min_fall: f32) {
+        self.make_downhill();
+        for k in 1..self.points.len() {
+            let cap = self.points[k - 1].y - min_fall.max(0.0);
+            if self.points[k].y > cap {
+                self.points[k].y = cap;
+            }
+        }
+    }
+
+    /// Sets a point's handle on one side, keeping the opposite handle collinear (its own length)
+    /// for smooth points (§5.1 editor constraint). Makes the tangent manual and fills a missing
+    /// opposite handle with a mirrored copy.
+    pub fn set_handle(&mut self, k: usize, out_side: bool, h: [f32; 3]) {
+        let Some(p) = self.points.get_mut(k) else { return };
+        p.tangent = Some(Tangent::Manual);
+        if out_side {
+            p.handle_out = Some(h);
+        } else {
+            p.handle_in = Some(h);
+        }
+        if p.mode == PointMode::Smooth {
+            let other = if out_side { &mut p.handle_in } else { &mut p.handle_out };
+            let len = other.map_or((h[0] * h[0] + h[2] * h[2]).sqrt(), |o| (o[0] * o[0] + o[2] * o[2]).sqrt());
+            let hl = (h[0] * h[0] + h[2] * h[2]).sqrt();
+            if hl > 1e-6 {
+                let y = other.map_or(-h[1], |o| o[1]);
+                *other = Some([-h[0] / hl * len, y, -h[2] / hl * len]);
+            }
         }
     }
 }
@@ -852,7 +1142,7 @@ mod tests {
         assert_eq!(pl.len(), 1 + 6, "ceil(11 / 2) = 6 steps");
         assert_eq!(pl[0][3], 10.0);
         assert!((pl[3][3] - 15.0).abs() < 1e-5 && (pl[3][2] - 2.0).abs() < 1e-5, "y and width are linear in t");
-        assert_eq!(pl[6], [11.0, 0.0, 4.0, 20.0]);
+        assert_eq!(pl[6], [11.0, 0.0, 4.0, 20.0, 0.0, 0.0]);
         assert_eq!(sp(SplineKind::Road, &[(0.0, 0.0, 0.0), (0.0, 0.0, 1.0)]).polyline().len(), 2, "zero chord still yields one step");
         assert_eq!(sp(SplineKind::Road, &[(0.0, 0.0, 0.0), (20000.0, 0.0, 1.0)]).polyline().len(), 1 + 4000);
         assert_eq!(s.influence_radius(), 10.0 + 12.0);
@@ -863,8 +1153,8 @@ mod tests {
         let pts = [(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (20.0, 20.0, 0.0), (0.0, 20.0, 0.0)];
         let open = sp(SplineKind::Road, &pts);
         let po = open.polyline();
-        assert_eq!(po[0], [0.0, 0.0, 0.0, 16.0]);
-        assert_eq!(*po.last().unwrap(), [0.0, 20.0, 0.0, 16.0]);
+        assert_eq!(po[0], [0.0, 0.0, 0.0, 16.0, 0.0, 0.0]);
+        assert_eq!(*po.last().unwrap(), [0.0, 20.0, 0.0, 16.0, 0.0, 0.0]);
         // Midpoint of the first open segment uses the clamped neighbour P0 twice.
         let seg = 10; // 20 studs / 2
         let mid = po[seg / 2];
@@ -886,6 +1176,9 @@ mod tests {
     #[test]
     fn bezier_segments_use_handles_only_when_both_exist() {
         let mut s = sp(SplineKind::Road, &[(0.0, 0.0, 0.0), (40.0, 0.0, 0.0)]);
+        for p in &mut s.points {
+            p.tangent = None; // 1.1 legacy points
+        }
         s.points[0].handle_out = Some([0.0, 0.0, 30.0]);
         s.points[1].handle_in = Some([0.0, 0.0, 30.0]);
         let pl = s.polyline();
@@ -955,5 +1248,187 @@ mod tests {
         assert_eq!(back, n);
         n.validate().unwrap();
         assert!(new_uuid() != new_uuid() && new_uuid().len() == 36);
+    }
+    fn bez(t: f64, a: f64, c1: f64, c2: f64, b: f64) -> f64 {
+        let u = 1.0 - t;
+        let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        k0 * a + k1 * c1 + k2 * c2 + k3 * b
+    }
+
+    #[test]
+    fn legacy_and_auto_points_reproduce_1_1_geometry() {
+        let pts = [(0.0, 0.0, 5.0), (30.0, 10.0, 4.0), (60.0, -5.0, 3.0), (90.0, 0.0, 2.0)];
+        let auto = sp(SplineKind::Road, &pts);
+        let mut legacy = auto.clone();
+        for p in &mut legacy.points {
+            p.tangent = None;
+        }
+        assert_eq!(auto.polyline(), legacy.polyline(), "smooth/auto equals 1.1 Catmull-Rom bit for bit");
+        assert!(!auto.uses_12_geometry() && !legacy.uses_12_geometry());
+        assert_eq!(auto.component_version(), ("path.road", 2));
+        // Legacy handles on both facing ends: Bézier, still 1.1 geometry.
+        legacy.points[1].handle_out = Some([5.0, 0.0, 5.0]);
+        legacy.points[2].handle_in = Some([-5.0, 0.0, 5.0]);
+        assert!(!legacy.uses_12_geometry());
+        // One legacy handle next to an AUTO end stays Catmull-Rom.
+        legacy.points[2].handle_in = None;
+        let mut plain = legacy.clone();
+        plain.points[1].handle_out = None;
+        assert_eq!(legacy.polyline(), plain.polyline());
+        // Manual tangent with both handles but an automatic neighbour: mixed Bézier, not 1.1 → version bump.
+        let mut m = auto.clone();
+        m.points[1].tangent = Some(Tangent::Manual);
+        m.points[1].handle_in = Some([-5.0, 0.0, 0.0]);
+        m.points[1].handle_out = Some([5.0, 0.0, 0.0]);
+        assert!(m.uses_12_geometry());
+        assert_eq!(m.component_version(), ("path.road", 3));
+        // Segment 1 → 2: explicit out at A, Catmull-Rom control in at B.
+        let (pl, seg) = m.polyline_segments();
+        let first = seg.iter().position(|k| *k == 1).unwrap();
+        let steps = seg.iter().filter(|k| **k == 1).count();
+        let s1 = 3;
+        let q = pl[first + s1];
+        let t = s1 as f64 / steps as f64;
+        let (a, b, p3) = ((30.0, 10.0), (60.0, -5.0), (90.0, 0.0));
+        let c2x = b.0 + -(p3.0 - a.0) / 6.0;
+        let c2z = b.1 + -(p3.1 - a.1) / 6.0;
+        assert_eq!(q[0], bez(t, a.0, a.0 + 5.0, c2x, b.0) as f32);
+        assert_eq!(q[1], bez(t, a.1, a.1 + 0.0, c2z, b.1) as f32);
+    }
+
+    #[test]
+    fn linear_and_corner_points() {
+        let mut s = sp(SplineKind::Path, &[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (20.0, 20.0, 0.0), (40.0, 20.0, 0.0)]);
+        for p in &mut s.points {
+            p.mode = PointMode::Linear;
+        }
+        let pl = s.polyline();
+        assert_eq!(pl.len(), 1 + 3 * 10);
+        for q in &pl[..11] {
+            assert_eq!(q[1], 0.0, "first segment is straight");
+        }
+        assert_eq!(pl[5][0], (0.0f64 + (20.0 - 0.0) * 0.5) as f32, "straight line parametrisation");
+        assert!(s.uses_12_geometry());
+        assert_eq!(s.component_version(), ("path.trail", 2));
+        // A linear point next to a curved segment straightens only its own facing side.
+        let mut one = sp(SplineKind::Path, &[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (20.0, 20.0, 0.0), (40.0, 20.0, 0.0)]);
+        one.points[1].mode = PointMode::Linear;
+        let (pl, seg) = one.polyline_segments();
+        let i = seg.iter().position(|k| *k == 1).unwrap() + 4; // index of s = 5 (t = 0.5) of segment 1
+        let (a, b, p3) = ((20.0, 0.0), (20.0, 20.0), (40.0, 20.0));
+        let c2 = (b.0 + -(p3.0 - a.0) / 6.0, b.1 + -(p3.1 - a.1) / 6.0);
+        assert_eq!(pl[i + 1][0], bez(0.5, a.0, a.0, c2.0, b.0) as f32);
+        assert_eq!(pl[i + 1][1], bez(0.5, a.1, a.1, c2.1, b.1) as f32);
+        // Corner with automatic tangent: zero controls on both sides of a corner-corner segment.
+        let mut c = sp(SplineKind::Ridge, &[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (20.0, 20.0, 0.0)]);
+        c.points[1].mode = PointMode::Corner;
+        c.points[2].mode = PointMode::Corner;
+        let (pl, seg) = c.polyline_segments();
+        let i = seg.iter().position(|k| *k == 1).unwrap() + 5;
+        assert_eq!(pl[i][0], 20.0);
+        assert_eq!(pl[i][1], bez(0.5, 0.0, 0.0, 20.0, 20.0) as f32);
+        // Manual tangent without handles is EXPLICIT(0).
+        let mut m = sp(SplineKind::Ridge, &[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0)]);
+        m.points[0].tangent = Some(Tangent::Manual);
+        m.points[1].tangent = Some(Tangent::Manual);
+        assert!(m.uses_12_geometry(), "manual without both handles");
+    }
+
+    #[test]
+    fn per_point_depth_height_and_f32_polyline() {
+        let mut r = sp(SplineKind::Valley, &[(-100.0, 0.0, 0.0), (100.0, 0.0, 0.0)]);
+        r.depth = 10.0;
+        r.points[0].depth = Some(0.0);
+        r.points[1].depth = Some(20.0);
+        let f = r.polyline_f32();
+        assert_eq!((f[0].depth, f.last().unwrap().depth), (0.0, 20.0));
+        assert_eq!(f[50].depth, (0.0f64 + (20.0 - 0.0) * 0.5) as f32);
+        assert_eq!(f[50].height, 0.0);
+        let (s, h) = run(&r, 50.0, None);
+        assert!((at(&s, &h, 2.0, 2.0) - 40.0).abs() < 0.3, "depth 10 mid-way: {}", at(&s, &h, 2.0, 2.0));
+        assert!(r.uses_12_geometry());
+        assert_eq!(r.component_version(), ("terrain.valley", 2));
+        assert_eq!(f.len(), r.polyline().len());
+    }
+
+    #[test]
+    fn edge_widens_full_weight_and_takes_edge_material() {
+        let mut road = sp(SplineKind::Road, &[(-100.0, 0.0, 10.0), (100.0, 0.0, 10.0)]);
+        road.width = 8.0;
+        road.falloff = 8.0;
+        assert_eq!(road.weight(6.0, 4.0), 1.0 - smoothstep(0.25));
+        road.edge = 4.0;
+        assert_eq!(road.weight(8.0, 4.0), 1.0, "hw + e is full weight");
+        assert_eq!(road.weight(12.0, 4.0), 0.5);
+        assert_eq!(road.influence_radius(), 4.0 + 4.0 + 8.0);
+        road.material = Some(Material::Asphalt);
+        road.edge_material = Some(Material::Ground);
+        let s = spec();
+        let mut out = vec![NO_MATERIAL; s.sample_count()];
+        road.paint_material(&s, s.full_rect(), &mut out, &road.polyline());
+        let at = |x: f32, z: f32| {
+            let (gx, gz) = s.world_to_grid(x, z);
+            out[(gz.round() as u32 * s.columns + gx.round() as u32) as usize]
+        };
+        assert_eq!(at(0.0, 2.0), Material::Asphalt.index());
+        assert_eq!(at(0.0, 6.0), Material::Ground.index());
+        assert_eq!(at(0.0, 10.0), NO_MATERIAL);
+        assert_eq!(road.component_version(), ("path.road", 3));
+        // Edge is ignored for kinds without one.
+        let mut ridge = sp(SplineKind::Ridge, &[(-100.0, 0.0, 0.0), (100.0, 0.0, 0.0)]);
+        ridge.edge = 9.0;
+        assert_eq!(ridge.edge_width(), 0.0);
+        assert!(!ridge.uses_12_geometry());
+    }
+
+    #[test]
+    fn streams_are_water_splines() {
+        let mut st = sp(SplineKind::Stream, &[(0.0, -100.0, 20.0), (0.0, 100.0, 25.0)]);
+        assert_eq!((st.width, st.falloff, st.depth, st.edge), (6.0, 4.0, 1.5, 2.0));
+        assert_eq!(st.component_version(), ("water.stream", 1), "stream v1 even with a bank");
+        st.closed = true;
+        assert!(!st.is_closed());
+        assert!(st.diagnostics(None).count(IssueKind::Uphill) > 0);
+        let (_, h) = run(&st, 30.0, None);
+        assert!(h.iter().all(|v| *v <= 30.0));
+        st.correct_downhill(1.0);
+        assert_eq!(st.points[1].y, 19.0);
+        assert_eq!(st.diagnostics(None).count(IssueKind::Uphill), 0);
+        assert_eq!(SplineKind::from_slug("stream"), Some(SplineKind::Stream));
+    }
+
+    #[test]
+    fn smooth_handles_stay_collinear_corner_handles_independent() {
+        let mut s = sp(SplineKind::Road, &[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (40.0, 0.0, 0.0)]);
+        s.set_handle(1, true, [6.0, 0.0, 8.0]);
+        assert_eq!(s.points[1].tangent, Some(Tangent::Manual));
+        let i = s.points[1].handle_in.unwrap();
+        assert!((i[0] + 6.0).abs() < 1e-5 && (i[2] + 8.0).abs() < 1e-5, "mirrored when missing: {i:?}");
+        s.set_handle(1, false, [-3.0, 0.0, 0.0]);
+        let o = s.points[1].handle_out.unwrap();
+        assert!((o[0] - 10.0).abs() < 1e-5 && o[2].abs() < 1e-5, "opposite keeps its length 10: {o:?}");
+        s.points[1].mode = PointMode::Corner;
+        s.set_handle(1, true, [0.0, 0.0, 5.0]);
+        assert_eq!(s.points[1].handle_in, Some([-3.0, 0.0, 0.0]), "corner: independent");
+    }
+
+    #[test]
+    fn point_fields_round_trip_in_project_json() {
+        let mut s = sp(SplineKind::River, &[(0.0, 0.0, 1.0), (9.0, 0.0, 0.0)]);
+        s.points[0].mode = PointMode::Corner;
+        s.points[0].depth = Some(3.0);
+        s.points[1].height = Some(2.0);
+        s.points[1].tangent = None;
+        s.edge = 3.0;
+        s.edge_material = Some(Material::Mud);
+        s.source = SourceRevision { revision: 4, content_crc: 77 };
+        let back: Spline = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let mut bad = s.clone();
+        bad.points[0].depth = Some(1001.0);
+        assert!(bad.validate().is_err());
+        bad.points[0].depth = None;
+        bad.edge = -1.0;
+        assert!(bad.validate().is_err());
     }
 }

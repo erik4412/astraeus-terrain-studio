@@ -1,11 +1,16 @@
-//! Project container version 4: the full editable [`Document`] (v3 added project ID,
+//! Project container version 5: the full editable [`Document`] (v3 added project ID,
 //! export revision and heightmap import provenance to the v2 manifest; v4 stores the
-//! unified spline model: kinds, uuid, falloff, profile, material, per-point width and handles).
+//! unified spline model: kinds, uuid, falloff, profile, material, per-point width and handles;
+//! v5 adds schema 1.2 data: point mode/tangent/depth/height, shoulder/bank and edge material,
+//! lakes, waterfalls, ocean coverage, Roblox terrain settings and object placement fields).
+//!
+//! Migration v4 → v5: points without `tangent` stay 1.1 legacy points (geometry unchanged),
+//! objects take `uuid = id` (§9.2) and layer `default`, ocean coverage defaults to the mask.
 //!
 //! Layout (integers little-endian):
 //! ```text
 //! 16 bytes  magic "ASTRAEUS-PROJECT"
-//! u32       container version (2, 3 or 4)
+//! u32       container version (2 to 5)
 //! u32       manifest length N (≤ 16 MiB)
 //! N bytes   manifest, UTF-8 JSON
 //! u32       CRC-32 of the manifest
@@ -18,18 +23,19 @@
 //! to a document with one empty sculpt layer; version 2 reads with a new project ID;
 //! versions 2 and 3 hold the old `Road(..)` / `River(..)` splines, which `Spline`'s
 //! deserialiser migrates (the identity of a migrated spline is its numeric id, matching
-//! the `spline:<id>` it was exported under); saving always writes version 4.
+//! the `spline:<id>` it was exported under); saving always writes version 5.
 
 use std::path::Path;
 
 use astraeus_core::document::{BlendMode, Layer, LayerSource, MeshObject};
 use astraeus_core::heightfield::{MAX_SAMPLES_PER_AXIS, check_height};
+use astraeus_core::water::{Lake, OceanCoverage, RobloxSettings, Waterfall};
 use astraeus_core::{Document, Heightfield, Material, MaterialRule, Spline, TerrainSpec, TiledRaster};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{self, MAGIC, ProjectError, save_bytes_atomically};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const MAX_MANIFEST: usize = 16 << 20;
 const MAX_LAYERS: usize = 256;
 
@@ -101,6 +107,14 @@ struct Manifest {
     #[serde(default)]
     veg_masks: std::collections::BTreeMap<String, ChunkRef>,
     // [wave2:B] end
+    #[serde(default)]
+    ocean_coverage: OceanCoverage,
+    #[serde(default)]
+    lakes: Vec<Lake>,
+    #[serde(default)]
+    waterfalls: Vec<Waterfall>,
+    #[serde(default)]
+    roblox_settings: Option<RobloxSettings>,
 }
 
 const FORMAT_NAME: &str = "astraeus-terrain-project";
@@ -199,6 +213,10 @@ pub fn encode_document(doc: &Document) -> Vec<u8> {
         vegetation: doc.vegetation.clone(),
         veg_masks,
         // [wave2:B] end
+        ocean_coverage: doc.ocean_coverage,
+        lakes: doc.lakes.clone(),
+        waterfalls: doc.waterfalls.clone(),
+        roblox_settings: doc.roblox_settings.clone(),
     };
     let json = serde_json::to_vec_pretty(&manifest).expect("manifest serialises");
     let mut out = Vec::with_capacity(32 + json.len() + blob.0.len());
@@ -226,7 +244,7 @@ pub fn decode_document(bytes: &[u8]) -> Result<(Document, u32), ProjectError> {
             let h = format::decode_project(bytes)?;
             Ok((Document::from_base(&h), 1))
         }
-        2..=4 => decode_v2(bytes).map(|d| (d, version)),
+        2..=5 => decode_v2(bytes).map(|d| (d, version)),
         v => Err(ProjectError::UnsupportedVersion(v)),
     }
 }
@@ -348,7 +366,8 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
     if furthest != blob.len() as u64 {
         return Err(bad("unexpected trailing or missing data"));
     }
-    let mut ids: Vec<u64> = layers.iter().map(|l| l.id).chain(m.splines.iter().map(|s| s.id)).chain(m.meshes.iter().map(|o| o.id)).collect();
+    let mut ids: Vec<u64> =
+        layers.iter().map(|l| l.id).chain(m.splines.iter().map(|s| s.id)).chain(m.meshes.iter().map(|o| o.id)).chain(m.lakes.iter().map(|l| l.id)).chain(m.waterfalls.iter().map(|w| w.id)).collect();
     ids.sort();
     if ids.windows(2).any(|w| w[0] == w[1]) || ids.last().is_some_and(|&mx| mx >= m.next_id) {
         return Err(bad("object identifiers are inconsistent"));
@@ -364,10 +383,23 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
     for s in &m.splines {
         s.validate().map_err(|e| bad(format!("spline '{}': {e}", s.name)))?;
     }
-    for o in &m.meshes {
+    let mut m = m;
+    for o in &mut m.meshes {
         if o.position.iter().chain(&o.rotation_deg).chain(&o.scale).any(|v| !v.is_finite()) {
             return Err(bad(format!("mesh '{}' has a non-finite transform", o.name)));
         }
+        o.migrate();
+    }
+    let mut ouuids: Vec<&str> = m.meshes.iter().map(|o| o.uuid.as_str()).collect();
+    ouuids.sort();
+    if ouuids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(bad("object identities are not unique"));
+    }
+    for l in &m.lakes {
+        l.validate().map_err(|e| bad(format!("lake '{}': {e}", l.name)))?;
+    }
+    for w in &m.waterfalls {
+        w.validate().map_err(|e| bad(format!("waterfall '{}': {e}", w.name)))?;
     }
     if m.water_level.is_some_and(|w| !w.is_finite()) {
         return Err(bad("water level is not finite"));
@@ -395,6 +427,10 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
         vegetation: m.vegetation,
         veg_masks,
         // [wave2:B] end
+        ocean_coverage: m.ocean_coverage,
+        lakes: m.lakes,
+        waterfalls: m.waterfalls,
+        roblox_settings: m.roblox_settings,
     })
 }
 
@@ -464,15 +500,24 @@ mod tests {
         road.settings.extra.insert("future".into(), serde_json::json!(1));
         d.splines.push(road);
         let mid = d.alloc_id();
-        d.meshes.push(MeshObject {
-            id: mid,
-            name: "Rock".into(),
-            path: "C:/models/rock.obj".into(),
-            position: [1.0, 2.0, 3.0],
-            rotation_deg: [0.0, 45.0, 0.0],
-            scale: [1.0, 1.0, 1.0],
-            visible: true,
-        });
+        let mut rock = MeshObject::new(mid, "Rock", "C:/models/rock.obj", [1.0, 2.0, 3.0]);
+        rock.rotation_deg = [0.0, 45.0, 0.0];
+        rock.roblox_asset_id = Some("123456".into());
+        rock.layer = "props".into();
+        rock.tags = vec!["stone".into()];
+        d.meshes.push(rock);
+        let lid = d.alloc_id();
+        d.lakes.push(astraeus_core::water::Lake::new(lid, "Lake", [0.0, 0.0], 30.0));
+        let wid = d.alloc_id();
+        d.waterfalls.push(astraeus_core::water::Waterfall { id: wid, uuid: "wf-1".into(), name: "Falls".into(), position: [1.0, 2.0, 3.0], top: 9.0, bottom: 2.0, width: 4.0, spline: None, metadata: Default::default() });
+        d.roblox_settings = Some(astraeus_core::water::RobloxSettings::default());
+        d.ocean_coverage = astraeus_core::water::OceanCoverage::Footprint;
+        let r = &mut d.splines[0];
+        r.points[0].mode = astraeus_core::spline::PointMode::Corner;
+        r.points[1].depth = Some(2.0);
+        r.points[1].tangent = None;
+        r.edge = 3.0;
+        r.edge_material = Some(Material::Ground);
         d.water_level = Some(12.5);
         d.imports.push(astraeus_core::document::ImportRecord {
             id: 99,
@@ -498,7 +543,7 @@ mod tests {
     fn v2_round_trip_preserves_everything() {
         let d = rich_doc();
         let (e, v) = decode_document(&encode_document(&d)).ok().unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         assert_eq!((d.project_id.clone(), d.imports.clone()), (e.project_id.clone(), e.imports.clone()));
         assert_eq!(bits(&d), bits(&e));
         assert_eq!(d.base.to_vec(), e.base.to_vec());
@@ -515,6 +560,66 @@ mod tests {
         assert_eq!(d.splines, e.splines);
         assert_eq!(d.meshes, e.meshes);
         assert_eq!((d.water_level, d.selection_active, d.active_layer, d.next_id), (e.water_level, e.selection_active, e.active_layer, e.next_id));
+        assert_eq!((&d.lakes, &d.waterfalls, &d.roblox_settings, d.ocean_coverage), (&e.lakes, &e.waterfalls, &e.roblox_settings, e.ocean_coverage));
+    }
+
+    /// A version 4 file as the 0.4 writer produced it: no 1.2 fields anywhere.
+    fn as_v4(doc: &Document) -> Vec<u8> {
+        let good = encode_document(doc);
+        let mlen = u32::from_le_bytes(good[20..24].try_into().unwrap()) as usize;
+        let mut m: serde_json::Value = serde_json::from_slice(&good[24..24 + mlen]).unwrap();
+        m["format_version"] = 4.into();
+        for k in ["ocean_coverage", "lakes", "waterfalls", "roblox_settings"] {
+            m.as_object_mut().unwrap().remove(k);
+        }
+        for o in m["meshes"].as_array_mut().unwrap() {
+            let o = o.as_object_mut().unwrap();
+            o.retain(|k, _| ["id", "name", "path", "position", "rotation_deg", "scale", "visible"].contains(&k.as_str()));
+        }
+        for sp in m["splines"].as_array_mut().unwrap() {
+            let sp = sp.as_object_mut().unwrap();
+            for k in ["edge", "edge_material", "source"] {
+                sp.remove(k);
+            }
+            for p in sp["points"].as_array_mut().unwrap() {
+                let p = p.as_object_mut().unwrap();
+                for k in ["mode", "tangent", "depth", "height"] {
+                    p.remove(k);
+                }
+            }
+        }
+        let json = serde_json::to_vec_pretty(&m).unwrap();
+        let mut out = good[..16].to_vec();
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&crc32fast::hash(&json).to_le_bytes());
+        out.extend_from_slice(&good[24 + mlen + 4..]);
+        out
+    }
+
+    #[test]
+    fn version_4_projects_migrate_to_5_with_unchanged_geometry() {
+        let mut d = rich_doc();
+        d.lakes.clear();
+        d.waterfalls.clear();
+        d.roblox_settings = None;
+        let r = &mut d.splines[0];
+        r.edge = 0.0;
+        r.edge_material = None;
+        for p in &mut r.points {
+            (p.mode, p.depth, p.height, p.tangent) = (astraeus_core::spline::PointMode::Smooth, None, None, None);
+        }
+        let (e, v) = decode_document(&as_v4(&d)).ok().unwrap();
+        assert_eq!(v, 4);
+        assert!(e.splines[0].points.iter().all(|p| p.tangent.is_none()), "v4 points stay 1.1 legacy points");
+        assert_eq!(e.splines[0].polyline(), d.splines[0].polyline());
+        assert_eq!(bits(&e), bits(&d), "composite bit-identical after migration");
+        assert_eq!(e.meshes[0].uuid, e.meshes[0].id.to_string(), "object uuid = id (§9.2)");
+        assert_eq!((e.meshes[0].layer.as_str(), e.meshes[0].roblox_asset_id.as_deref()), ("default", None));
+        assert_eq!(e.ocean_coverage, astraeus_core::water::OceanCoverage::Mask);
+        let (f, v) = decode_document(&encode_document(&e)).ok().unwrap();
+        assert_eq!((v, &f.meshes, &f.splines), (5, &e.meshes, &e.splines));
     }
 
     /// Rewrites a freshly encoded project as the previous (version 3) writer produced it:
@@ -554,7 +659,7 @@ mod tests {
         assert_eq!(road.points.len(), 2);
         // Saving migrates to the current version, and the result is stable.
         let (f, v) = decode_document(&encode_document(&e)).ok().unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         assert_eq!(f.splines, e.splines);
         assert_eq!(bits(&f), bits(&e));
     }
@@ -583,7 +688,7 @@ mod tests {
             cases.push((name, b));
         }
         let mut v3 = good.clone();
-        v3[16] = 5;
+        v3[16] = 6;
         cases.push(("future version", v3));
         for (name, b) in cases {
             assert!(decode_document(&b).is_err(), "{name} accepted");

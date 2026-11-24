@@ -1,4 +1,4 @@
-//! Worldforger world package (`.wfgworld`), container version 1, schema 1.1 (reads 1.0 and 1.1).
+//! Worldforger world package (`.wfgworld`), container version 1, schema 1.2 (reads 1.0 to 1.2).
 //! The contract is `docs/wfgworld-schema.md`.
 //!
 //! ```text
@@ -30,7 +30,10 @@ use std::path::Path;
 
 use astraeus_core::document::Document;
 use astraeus_core::material::Material;
-use astraeus_core::spline::{ControlPoint, MAX_SPLINE_POINTS, MAX_SPLINES, Spline, SplineKind, SplineMode, SplineProfile};
+use astraeus_core::heightfield::MAX_ABS_COORD;
+use astraeus_core::objects::{self, AssetKind, MAX_OBJECTS, MeshObject, Pivot, clean_name};
+use astraeus_core::spline::{ControlPoint, MAX_SPLINE_POINTS, MAX_SPLINES, PointMode, SourceRevision, Spline, SplineKind, SplineMode, SplineProfile, Tangent};
+use astraeus_core::water::{self, Lake, LakeKind, MAX_LAKES, Ocean, OceanCoverage, RobloxSettings, Shoreline, Waterfall};
 use astraeus_core::{Heightfield, Rect, TerrainSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,11 +44,16 @@ pub const MAGIC: &[u8; 8] = b"WFGWORLD";
 pub const CONTAINER_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 32;
 pub const SCHEMA_MAJOR: u32 = 1;
-pub const SCHEMA_MINOR: u32 = 1;
+pub const SCHEMA_MINOR: u32 = 2;
 pub const MAX_MANIFEST: u64 = 16 << 20;
 pub const MAX_PACKAGE: u64 = 1 << 30;
 pub const MAX_PAYLOADS: usize = 256;
 pub const MAX_COMPONENTS: usize = 100_000;
+/// Terrain samples per axis (§1, per axis).
+pub const MAX_TERRAIN_AXIS: u32 = 4096;
+/// `mask.*` and `water.bodies` payloads per package.
+pub const MAX_MASKS: usize = 32;
+pub const MAX_VEGETATION_LAYERS: usize = 64;
 
 /// Component families the schema reserves. Astraeus emits only the types marked `emitted`.
 pub struct ComponentTypeInfo {
@@ -53,51 +61,57 @@ pub struct ComponentTypeInfo {
     pub family: &'static str,
     pub version: u32,
     pub emitted_by_astraeus: bool,
+    /// Understood (validated and parsed) by this reader.
+    pub read_by_astraeus: bool,
     pub description: &'static str,
 }
 
 pub const COMPONENT_TYPES: &[ComponentTypeInfo] = &[
-    ComponentTypeInfo { name: "water.level", family: "Water", version: 1, emitted_by_astraeus: true, description: "Global water surface over the terrain footprint" },
-    ComponentTypeInfo { name: "water.ocean", family: "Water", version: 1, emitted_by_astraeus: false, description: "Ocean body with shoreline region" },
-    ComponentTypeInfo { name: "water.lake", family: "Water", version: 1, emitted_by_astraeus: false, description: "Lake body with surface and mask" },
-    ComponentTypeInfo { name: "water.river", family: "Water", version: 2, emitted_by_astraeus: true, description: "River spline (common spline block): channel and water surface profile" },
-    ComponentTypeInfo { name: "water.waterfall", family: "Water", version: 1, emitted_by_astraeus: false, description: "Waterfall effect between two elevations" },
-    ComponentTypeInfo { name: "path.road", family: "Paths", version: 2, emitted_by_astraeus: true, description: "Road spline (common spline block) with grade profile and cross-section" },
-    ComponentTypeInfo { name: "path.trail", family: "Paths", version: 1, emitted_by_astraeus: true, description: "Footpath spline (common spline block)" },
-    ComponentTypeInfo { name: "terrain.ridge", family: "Terrain", version: 1, emitted_by_astraeus: true, description: "Ridge spline: raises terrain along a curve" },
-    ComponentTypeInfo { name: "terrain.valley", family: "Terrain", version: 1, emitted_by_astraeus: true, description: "Valley spline: lowers terrain along a curve" },
-    ComponentTypeInfo { name: "terrain.modifier", family: "Terrain", version: 1, emitted_by_astraeus: true, description: "Custom spline modifier: raise, lower or flatten" },
-    ComponentTypeInfo { name: "path.railway", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Railway" },
-    ComponentTypeInfo { name: "path.drainage", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Drainage channel" },
-    ComponentTypeInfo { name: "path.wall", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Wall along a spline" },
-    ComponentTypeInfo { name: "path.fence", family: "Paths", version: 1, emitted_by_astraeus: false, description: "Fence along a spline" },
-    ComponentTypeInfo { name: "geometry.mesh", family: "Geometry", version: 1, emitted_by_astraeus: true, description: "Placed mesh with transform and asset reference" },
-    ComponentTypeInfo { name: "geometry.rock", family: "Geometry", version: 1, emitted_by_astraeus: false, description: "Rock" },
-    ComponentTypeInfo { name: "geometry.cave", family: "Geometry", version: 1, emitted_by_astraeus: false, description: "Cave volume" },
-    ComponentTypeInfo { name: "geometry.cliff", family: "Geometry", version: 1, emitted_by_astraeus: false, description: "Cliff mesh" },
-    ComponentTypeInfo { name: "geometry.bridge", family: "Geometry", version: 1, emitted_by_astraeus: false, description: "Bridge" },
-    ComponentTypeInfo { name: "geometry.building", family: "Geometry", version: 1, emitted_by_astraeus: false, description: "Building" },
-    ComponentTypeInfo { name: "terrain.material_rules", family: "Terrain", version: 1, emitted_by_astraeus: true, description: "Ordered material rules (already applied to the material payload)" },
-    ComponentTypeInfo { name: "distribution.trees", family: "Distribution", version: 1, emitted_by_astraeus: false, description: "Tree scatter rule" },
-    ComponentTypeInfo { name: "distribution.vegetation", family: "Distribution", version: 1, emitted_by_astraeus: false, description: "Vegetation scatter rule" },
-    ComponentTypeInfo { name: "distribution.scatter", family: "Distribution", version: 1, emitted_by_astraeus: false, description: "Generic procedural scatter" },
-    ComponentTypeInfo { name: "structure.biome", family: "World structure", version: 1, emitted_by_astraeus: false, description: "Biome region" },
-    ComponentTypeInfo { name: "structure.tile", family: "World structure", version: 1, emitted_by_astraeus: false, description: "Streaming tile" },
-    ComponentTypeInfo { name: "structure.region", family: "World structure", version: 1, emitted_by_astraeus: false, description: "Named region" },
-    ComponentTypeInfo { name: "structure.location", family: "World structure", version: 1, emitted_by_astraeus: false, description: "Named location" },
-    ComponentTypeInfo { name: "gameplay.spawn", family: "Gameplay", version: 1, emitted_by_astraeus: false, description: "Spawn point" },
-    ComponentTypeInfo { name: "gameplay.checkpoint", family: "Gameplay", version: 1, emitted_by_astraeus: false, description: "Checkpoint" },
-    ComponentTypeInfo { name: "gameplay.trigger", family: "Gameplay", version: 1, emitted_by_astraeus: false, description: "Trigger volume" },
-    ComponentTypeInfo { name: "gameplay.nav_hint", family: "Gameplay", version: 1, emitted_by_astraeus: false, description: "Navigation hint" },
-    ComponentTypeInfo { name: "environment.lighting", family: "Environment", version: 1, emitted_by_astraeus: false, description: "Lighting" },
-    ComponentTypeInfo { name: "environment.atmosphere", family: "Environment", version: 1, emitted_by_astraeus: false, description: "Atmosphere" },
-    ComponentTypeInfo { name: "environment.sky", family: "Environment", version: 1, emitted_by_astraeus: false, description: "Sky" },
-    ComponentTypeInfo { name: "environment.fog", family: "Environment", version: 1, emitted_by_astraeus: false, description: "Fog" },
-    ComponentTypeInfo { name: "environment.post", family: "Environment", version: 1, emitted_by_astraeus: false, description: "Post-processing" },
-    ComponentTypeInfo { name: "reference.texture", family: "References", version: 1, emitted_by_astraeus: false, description: "Texture asset" },
-    ComponentTypeInfo { name: "reference.decal", family: "References", version: 1, emitted_by_astraeus: false, description: "Decal asset" },
-    ComponentTypeInfo { name: "reference.sound", family: "References", version: 1, emitted_by_astraeus: false, description: "Sound asset" },
-    ComponentTypeInfo { name: "reference.asset_id", family: "References", version: 1, emitted_by_astraeus: false, description: "Roblox asset ID" },
+    ComponentTypeInfo { name: "water.level", family: "Water", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Global water surface over the terrain footprint" },
+    ComponentTypeInfo { name: "water.ocean", family: "Water", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Ocean body with shoreline region" },
+    ComponentTypeInfo { name: "water.lake", family: "Water", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Lake: index into water.bodies with its own surface elevation and shoreline rule" },
+    ComponentTypeInfo { name: "water.river", family: "Water", version: 3, emitted_by_astraeus: true, read_by_astraeus: true, description: "River spline (common spline block): channel and water surface profile" },
+    ComponentTypeInfo { name: "water.waterfall", family: "Water", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Waterfall marker between two elevations (metadata only)" },
+    ComponentTypeInfo { name: "water.stream", family: "Water", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Stream spline: river geometry with stream defaults" },
+    ComponentTypeInfo { name: "object.placement", family: "Geometry", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Placed object: uuid, layer, YXZ-degree transform, Roblox asset id, placeholder" },
+    ComponentTypeInfo { name: "roblox.terrain_settings", family: "Environment", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Global Roblox water appearance and grass decoration" },
+    ComponentTypeInfo { name: "vegetation.scatter", family: "Distribution", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Vegetation layer rules (instances generated by WorldForger)" },
+    ComponentTypeInfo { name: "path.road", family: "Paths", version: 3, emitted_by_astraeus: true, read_by_astraeus: true, description: "Road spline (common spline block) with grade profile and cross-section" },
+    ComponentTypeInfo { name: "path.trail", family: "Paths", version: 2, emitted_by_astraeus: true, read_by_astraeus: true, description: "Footpath spline (common spline block)" },
+    ComponentTypeInfo { name: "terrain.ridge", family: "Terrain", version: 2, emitted_by_astraeus: true, read_by_astraeus: true, description: "Ridge spline: raises terrain along a curve" },
+    ComponentTypeInfo { name: "terrain.valley", family: "Terrain", version: 2, emitted_by_astraeus: true, read_by_astraeus: true, description: "Valley spline: lowers terrain along a curve" },
+    ComponentTypeInfo { name: "terrain.modifier", family: "Terrain", version: 2, emitted_by_astraeus: true, read_by_astraeus: true, description: "Custom spline modifier: raise, lower or flatten" },
+    ComponentTypeInfo { name: "path.railway", family: "Paths", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Railway" },
+    ComponentTypeInfo { name: "path.drainage", family: "Paths", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Drainage channel" },
+    ComponentTypeInfo { name: "path.wall", family: "Paths", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Wall along a spline" },
+    ComponentTypeInfo { name: "path.fence", family: "Paths", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Fence along a spline" },
+    ComponentTypeInfo { name: "geometry.mesh", family: "Geometry", version: 1, emitted_by_astraeus: false, read_by_astraeus: true, description: "Placed mesh (1.0/1.1); read and migrated to object.placement" },
+    ComponentTypeInfo { name: "geometry.rock", family: "Geometry", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Rock" },
+    ComponentTypeInfo { name: "geometry.cave", family: "Geometry", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Cave volume" },
+    ComponentTypeInfo { name: "geometry.cliff", family: "Geometry", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Cliff mesh" },
+    ComponentTypeInfo { name: "geometry.bridge", family: "Geometry", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Bridge" },
+    ComponentTypeInfo { name: "geometry.building", family: "Geometry", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Building" },
+    ComponentTypeInfo { name: "terrain.material_rules", family: "Terrain", version: 1, emitted_by_astraeus: true, read_by_astraeus: true, description: "Ordered material rules (already applied to the material payload)" },
+    ComponentTypeInfo { name: "distribution.trees", family: "Distribution", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Tree scatter rule" },
+    ComponentTypeInfo { name: "distribution.vegetation", family: "Distribution", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Vegetation scatter rule" },
+    ComponentTypeInfo { name: "distribution.scatter", family: "Distribution", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Generic procedural scatter" },
+    ComponentTypeInfo { name: "structure.biome", family: "World structure", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Biome region" },
+    ComponentTypeInfo { name: "structure.tile", family: "World structure", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Streaming tile" },
+    ComponentTypeInfo { name: "structure.region", family: "World structure", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Named region" },
+    ComponentTypeInfo { name: "structure.location", family: "World structure", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Named location" },
+    ComponentTypeInfo { name: "gameplay.spawn", family: "Gameplay", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Spawn point" },
+    ComponentTypeInfo { name: "gameplay.checkpoint", family: "Gameplay", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Checkpoint" },
+    ComponentTypeInfo { name: "gameplay.trigger", family: "Gameplay", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Trigger volume" },
+    ComponentTypeInfo { name: "gameplay.nav_hint", family: "Gameplay", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Navigation hint" },
+    ComponentTypeInfo { name: "environment.lighting", family: "Environment", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Lighting" },
+    ComponentTypeInfo { name: "environment.atmosphere", family: "Environment", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Atmosphere" },
+    ComponentTypeInfo { name: "environment.sky", family: "Environment", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Sky" },
+    ComponentTypeInfo { name: "environment.fog", family: "Environment", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Fog" },
+    ComponentTypeInfo { name: "environment.post", family: "Environment", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Post-processing" },
+    ComponentTypeInfo { name: "reference.texture", family: "References", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Texture asset" },
+    ComponentTypeInfo { name: "reference.decal", family: "References", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Decal asset" },
+    ComponentTypeInfo { name: "reference.sound", family: "References", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Sound asset" },
+    ComponentTypeInfo { name: "reference.asset_id", family: "References", version: 1, emitted_by_astraeus: false, read_by_astraeus: false, description: "Roblox asset ID" },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +271,10 @@ pub struct PackagePlan {
     /// Further payloads (`water.bodies`, `mask.*`), laid out after `terrain.height_base`, in order.
     pub extra: Vec<ExtraPayload>,
     pub estimated_bytes: u64,
+    /// Errors that block the export (shown in the readiness preview; `write` refuses).
+    pub blocking: Vec<String>,
+    /// Source revision per spline (editor id) written into `ownership`; applied by [`commit_export`].
+    pub sources: Vec<(u64, SourceRevision)>,
 }
 
 /// A payload contributed by a component exporter (water, vegetation). `extra` is the manifest
@@ -288,12 +306,21 @@ fn handle(h: Option<[f32; 3]>) -> Value {
     h.map_or(Value::Null, |h| json!({ "x": h[0], "y": h[1], "z": h[2] }))
 }
 
-/// The common spline block (`params.spline`, schema §4). `oy` is the datum, for `world_y`.
-pub fn spline_block(s: &Spline, oy: f32) -> Value {
+/// The common spline block (`params.spline`, schema §4, 1.2 fields included). `oy` is the datum,
+/// for `world_y`; `ownership` = (project id, source revision), omitted when None (golden files).
+pub fn spline_block(s: &Spline, oy: f32, ownership: Option<(&str, u64)>) -> Value {
     let points: Vec<Value> = s
         .points
         .iter()
-        .map(|p| json!({ "x": p.x, "z": p.z, "y": p.y, "world_y": p.y + oy, "width": p.width, "handle_in": handle(p.handle_in), "handle_out": handle(p.handle_out) }))
+        .map(|p| {
+            let mut o = json!({ "x": p.x, "z": p.z, "y": p.y, "world_y": p.y + oy, "width": p.width, "depth": p.depth, "height": p.height,
+                "mode": p.mode.slug(), "handle_in": handle(p.handle_in), "handle_out": handle(p.handle_out) });
+            // Absent tangent = 1.1 legacy point (§5.1); written only for 1.2 points.
+            if let Some(t) = p.tangent {
+                o["tangent"] = json!(if t == Tangent::Manual { "manual" } else { "auto" });
+            }
+            o
+        })
         .collect();
     let mut settings = serde_json::Map::new();
     for (k, v) in &s.settings.extra {
@@ -302,25 +329,35 @@ pub fn spline_block(s: &Spline, oy: f32) -> Value {
     settings.insert("max_grade_pct".into(), json!(s.settings.max_grade_pct));
     settings.insert("min_radius".into(), json!(s.settings.min_radius));
     settings.insert("mode".into(), serde_json::to_value(s.settings.mode).expect("mode serialises"));
-    json!({
-        "uuid": s.uuid, "kind": s.kind.slug(), "closed": s.closed && s.kind != SplineKind::River, "enabled": s.enabled, "curve": "catmull-rom",
-        "points": points, "width": s.width, "falloff": s.falloff, "depth": s.depth, "height": s.height,
+    let e = s.edge_width();
+    let (shoulder, bank) = if s.kind.is_water() { (0.0, e) } else { (e, 0.0) };
+    let mut b = json!({
+        "uuid": s.uuid, "kind": s.kind.slug(), "display_name": clean_name(&s.name), "closed": s.closed && !s.kind.is_water(), "enabled": s.enabled, "curve": "catmull-rom",
+        "points": points, "width": s.width, "falloff": s.falloff, "shoulder": shoulder, "bank": bank, "depth": s.depth, "height": s.height,
         "profile": serde_json::to_value(s.profile).expect("profile serialises"),
-        "material": s.material.map(|m| m.enum_name()), "seed": s.seed,
+        "material": s.material.map(|m| m.enum_name()), "edge_material": s.edge_material.filter(|_| e > 0.0).map(|m| m.enum_name()), "seed": s.seed,
         "settings": settings, "metadata": s.metadata,
-    })
+    });
+    if let Some((pid, rev)) = ownership {
+        b["ownership"] = json!({ "owner": "package", "project_id": pid, "source_revision": rev });
+    }
+    b
 }
 
-fn spline_component(s: &Spline, oy: f32) -> Component {
-    let (type_, version) = s.kind.component();
-    Component {
+/// The spline component, and the source revision it was written with. `source_revision` stays at
+/// the revision that last changed the spline's content, so unchanged splines keep their fingerprint.
+fn spline_component(s: &Spline, oy: f32, project_id: &str, revision: u64) -> (Component, SourceRevision) {
+    let (type_, version) = s.component_version();
+    let content = crc32fast::hash(&serde_json::to_vec(&json!([type_, version, s.name, spline_block(s, oy, None)])).expect("json"));
+    let source = if s.source.revision > 0 && s.source.content_crc == content { s.source } else { SourceRevision { revision, content_crc: content } };
+    let c = Component {
         id: format!("spline:{}", s.uuid),
         type_: type_.into(),
         version,
         required: false,
-        name: s.name.clone(),
+        name: clean_name(&s.name),
         transform: None,
-        params: json!({ "spline": spline_block(s, oy) }),
+        params: json!({ "spline": spline_block(s, oy, Some((project_id, source.revision))) }),
         payloads: vec![],
         assets: vec![],
         dependencies: vec!["terrain.height".into()],
@@ -329,7 +366,8 @@ fn spline_component(s: &Spline, oy: f32) -> Component {
         status: Compatibility::Baked,
         fingerprint: String::new(),
     }
-    .seal()
+    .seal();
+    (c, source)
 }
 
 fn is_spline_type(t: &str) -> bool {
@@ -376,7 +414,24 @@ pub fn spline_block_of(c: &Component) -> Result<Value, String> {
     }))
 }
 
-/// Parses and validates a common spline block (limits: at most 4096 points, finite coordinates within 1e6).
+/// A handle as `{x, y, z}` or `[x, y, z]` (§4).
+fn handle_of(v: Option<&Value>) -> Result<Option<[f32; 3]>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) if a.len() == 3 => {
+            let f = |i: usize| a[i].as_f64().map(|x| x as f32).ok_or("bad handle");
+            Ok(Some([f(0)?, f(1)?, f(2)?]))
+        }
+        Some(o) => Ok(Some([num(o, "x").ok_or("bad handle")?, num(o, "y").unwrap_or(0.0), num(o, "z").ok_or("bad handle")?])),
+    }
+}
+
+fn material_of(v: Option<&Value>) -> Option<Material> {
+    v.and_then(Value::as_str).and_then(Material::from_enum_name)
+}
+
+/// Parses and validates a common spline block (limits: at most 4096 points, finite coordinates
+/// within 1e6, 1.2 ranges). 1.1 points (no `mode`/`tangent`) read as smooth with a legacy tangent.
 /// The editor-internal `id` is 0. Unknown materials are dropped.
 pub fn spline_from_block(b: &Value, name: &str) -> Result<Spline, String> {
     let kind = b.get("kind").and_then(Value::as_str).and_then(SplineKind::from_slug).ok_or("unknown spline kind")?;
@@ -384,32 +439,52 @@ pub fn spline_from_block(b: &Value, name: &str) -> Result<Spline, String> {
     if pts.len() > MAX_SPLINE_POINTS {
         return Err(format!("{} points; at most {MAX_SPLINE_POINTS}", pts.len()));
     }
-    let h = |v: Option<&Value>| -> Result<Option<[f32; 3]>, String> {
-        match v {
-            None | Some(Value::Null) => Ok(None),
-            Some(o) => Ok(Some([num(o, "x").ok_or("bad handle")?, num(o, "y").unwrap_or(0.0), num(o, "z").ok_or("bad handle")?])),
-        }
-    };
     let mut points = Vec::with_capacity(pts.len());
     for q in pts {
         let (x, z) = (num(q, "x").ok_or("point without x")?, num(q, "z").ok_or("point without z")?);
         let y = num(q, "y").or_else(|| num(q, "elevation")).ok_or("point without y")?;
-        points.push(ControlPoint { x, z, y, width: num(q, "width"), handle_in: h(q.get("handle_in"))?, handle_out: h(q.get("handle_out"))? });
+        let mode = match q.get("mode").and_then(Value::as_str) {
+            None => PointMode::Smooth,
+            Some(m) => PointMode::from_slug(m).ok_or("unknown point mode")?,
+        };
+        let tangent = match q.get("tangent").and_then(Value::as_str) {
+            None => None,
+            Some("auto") => Some(Tangent::Auto),
+            Some("manual") => Some(Tangent::Manual),
+            Some(_) => return Err("unknown point tangent".into()),
+        };
+        points.push(ControlPoint {
+            x,
+            z,
+            y,
+            width: num(q, "width"),
+            depth: num(q, "depth"),
+            height: num(q, "height"),
+            handle_in: handle_of(q.get("handle_in"))?,
+            handle_out: handle_of(q.get("handle_out"))?,
+            mode,
+            tangent,
+        });
     }
-    let mut s = Spline::new(0, kind, name, ControlPoint::new(0.0, 0.0, 0.0));
+    let mut s = Spline::new(0, kind, clean_name(name), ControlPoint::new(0.0, 0.0, 0.0));
     s.points = points;
     s.uuid = b.get("uuid").and_then(Value::as_str).ok_or("missing uuid")?.to_string();
     s.closed = b.get("closed").and_then(Value::as_bool).unwrap_or(false);
+    if s.closed && kind.is_water() {
+        return Err("rivers and streams are never closed".into());
+    }
     s.enabled = b.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     s.width = num(b, "width").unwrap_or(s.width);
     s.falloff = num(b, "falloff").unwrap_or(s.falloff);
     s.depth = num(b, "depth").unwrap_or(s.depth);
     s.height = num(b, "height").unwrap_or(s.height);
+    s.edge = num(b, if kind.is_water() { "bank" } else { "shoulder" }).unwrap_or(0.0);
     s.profile = match b.get("profile").and_then(Value::as_str) {
         Some("linear") => SplineProfile::Linear,
         _ => SplineProfile::Smooth,
     };
-    s.material = b.get("material").and_then(Value::as_str).and_then(Material::from_enum_name);
+    s.material = material_of(b.get("material"));
+    s.edge_material = material_of(b.get("edge_material"));
     s.seed = b.get("seed").and_then(Value::as_u64).unwrap_or(0);
     if let Some(Value::Object(o)) = b.get("settings") {
         for (k, v) in o {
@@ -430,13 +505,78 @@ pub fn spline_from_block(b: &Value, name: &str) -> Result<Spline, String> {
     Ok(s)
 }
 
+/// A spline component as parsed: block migrated, id = `spline:` + uuid, kind matching the type.
+pub fn spline_of(c: &Component) -> Result<Spline, String> {
+    let b = spline_block_of(c)?;
+    let s = spline_from_block(&b, &c.name)?;
+    if c.id != format!("spline:{}", s.uuid) {
+        return Err(format!("id {} does not match uuid {}", c.id, s.uuid));
+    }
+    if s.kind.component().0 != c.type_ {
+        return Err(format!("kind {} inside {}", s.kind.slug(), c.type_));
+    }
+    Ok(s)
+}
+
 /// Every spline component this reader understands, parsed (1.0 road and river migrated).
 pub fn splines(p: &Package) -> Vec<Result<Spline, String>> {
-    p.known
-        .iter()
-        .filter(|c| is_spline_type(&c.type_))
-        .map(|c| spline_block_of(c).and_then(|b| spline_from_block(&b, &c.name)))
-        .collect()
+    p.known.iter().filter(|c| is_spline_type(&c.type_)).map(spline_of).collect()
+}
+
+fn envelope(id: String, type_: &str, name: &str, params: Value, import: &str, status: Compatibility) -> Component {
+    Component {
+        id,
+        type_: type_.into(),
+        version: 1,
+        required: false,
+        name: clean_name(name),
+        transform: None,
+        params,
+        payloads: vec![],
+        assets: vec![],
+        dependencies: vec![],
+        import: import.into(),
+        ownership: "package".into(),
+        status,
+        fingerprint: String::new(),
+    }
+}
+
+fn lake_component(l: &Lake, bounds: [u32; 4]) -> Component {
+    let params = json!({ "uuid": l.uuid, "index": l.index, "surface_elevation": l.surface, "kind": l.kind.slug(), "bounds": bounds,
+        "shoreline": { "material": l.shoreline.material.map(|m| m.enum_name()), "width": l.shoreline.width, "above": l.shoreline.above },
+        "appearance": l.color.map(|c| json!({ "color": c })), "metadata": l.metadata });
+    let mut c = envelope(format!("lake:{}", l.uuid), "water.lake", &l.name, params, "create", Compatibility::Native);
+    c.payloads = vec!["water.bodies".into()];
+    c.dependencies = vec!["terrain.height".into()];
+    c.seal()
+}
+
+fn waterfall_component(w: &Waterfall) -> Component {
+    let params = json!({ "uuid": w.uuid, "position": w.position, "top": w.top, "bottom": w.bottom, "width": w.width, "spline": w.spline, "metadata": w.metadata });
+    envelope(format!("waterfall:{}", w.uuid), "water.waterfall", &w.name, params, "metadata_only", Compatibility::ReferenceOnly).seal()
+}
+
+fn object_component(o: &MeshObject) -> Component {
+    let params = json!({ "uuid": o.uuid, "layer": o.layer, "tags": o.tags, "pivot": if o.pivot == Pivot::Bottom { "bottom" } else { "origin" },
+        "anchored": o.anchored, "can_collide": o.can_collide, "cast_shadow": o.cast_shadow,
+        "placeholder": { "size": o.placeholder_size, "color": o.placeholder_color }, "metadata": { "visible": o.visible } });
+    let status = if o.roblox_asset_id.is_some() { Compatibility::Native } else { Compatibility::MissingAsset };
+    let mut c = envelope(format!("object:{}", o.uuid), "object.placement", &o.name, params, "create", status);
+    c.transform = Some(Transform { position: o.position, rotation_deg: o.rotation_deg, scale: o.scale });
+    c.assets = vec![AssetRef { kind: o.asset_kind.slug().into(), file_name: o.file_name(), file_crc32: None, roblox_asset_id: o.roblox_asset_id.clone() }];
+    c.seal()
+}
+
+fn settings_component(r: &RobloxSettings) -> Component {
+    let params = json!({ "water": { "color": r.water_color, "transparency": r.water_transparency, "reflectance": r.water_reflectance,
+            "wave_size": r.wave_size, "wave_speed": r.wave_speed },
+        "grass": { "decoration": r.decoration, "length": r.grass_length }, "material_colors": r.material_colors });
+    envelope("roblox:terrain_settings".into(), "roblox.terrain_settings", "Roblox terrain settings", params, "create", Compatibility::Native).seal()
+}
+
+fn raster_payload(id: &str, kind: &str, encoding: &str, s: &TerrainSpec, bytes: Vec<u8>, extra: Value) -> ExtraPayload {
+    ExtraPayload { id: id.into(), kind: kind.into(), encoding: encoding.into(), dims: [s.columns, s.rows], bytes, extra }
 }
 
 /// Builds the package contents from the editor state (`composite` and resolved `materials` cover the full terrain).
@@ -444,89 +584,148 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
     let s = doc.spec;
     let (fw, fl) = s.footprint();
     let (lo, hi) = composite.min_max();
+    let revision = doc.export_revision + 1;
     let mut heights = Vec::with_capacity(composite.heights().len() * 4);
     for h in composite.heights() {
         heights.extend_from_slice(&h.to_le_bytes());
     }
-    let mats = materials.to_vec();
-    let height_base = (!doc.splines.is_empty()).then(|| {
+    let mut mats = materials.to_vec();
+    let mut summary = ExportSummary::default();
+    let mut blocking: Vec<String> = Vec::new();
+    // Water: ocean mask, lakes and the shoreline bake (into both material payloads).
+    let ocean = doc.water_level.map(|w| Ocean { surface: w, coverage: doc.ocean_coverage });
+    let mut lakes = doc.lakes.clone();
+    let enabled_lakes = lakes.iter().filter(|l| l.enabled).count();
+    if enabled_lakes > MAX_LAKES {
+        blocking.push(format!("{enabled_lakes} lakes; a package holds at most {MAX_LAKES}"));
+    }
+    let wants_bodies = enabled_lakes > 0 || ocean.is_some_and(|o| o.coverage == OceanCoverage::Mask);
+    let (bodies, lake_bounds) = if wants_bodies {
+        let (b, bounds) = water::bodies_raster(&s, composite.heights(), ocean, &mut lakes);
+        (Some(b), bounds)
+    } else {
+        (None, vec![None; lakes.len()])
+    };
+    let height_base_hf = (!doc.splines.is_empty()).then(|| doc.composite_base());
+    let mut materials_base = height_base_hf.as_ref().map(|hb| {
+        let mut d = doc.clone();
+        d.splines.clear();
+        let mut m = Vec::new();
+        d.resolve_materials(hb, s.full_rect(), &mut m);
+        m
+    });
+    if let Some(b) = &bodies {
+        let n = water::bake_shorelines(&s, composite.heights(), b, &lakes, &mut mats);
+        if let Some(mb) = materials_base.as_mut() {
+            water::bake_shorelines(&s, composite.heights(), b, &lakes, mb);
+        }
+        if n > 0 {
+            summary.baked.push(format!("Shoreline materials on {n} sample(s) baked into terrain.materials"));
+        }
+    }
+    let height_base = height_base_hf.as_ref().map(|hb| {
         let mut b = Vec::with_capacity(heights.len());
-        for h in doc.composite_base().heights() {
+        for h in hb.heights() {
             b.extend_from_slice(&h.to_le_bytes());
         }
         b
     });
     let mut comps: Vec<Component> = Vec::new();
-    let mut summary = ExportSummary::default();
-    if let Some(w) = doc.water_level {
-        comps.push(Component {
-            id: "water:level".into(),
-            type_: "water.level".into(),
-            version: 1,
-            required: false,
-            name: "Water level".into(),
-            transform: None,
-            params: json!({ "surface_elevation": w, "world_y": w + s.origin[1], "region": "terrain footprint", "fill": "air below the surface becomes water" }),
-            payloads: vec![],
-            assets: vec![],
-            dependencies: vec!["terrain.height".into()],
-            import: "create".into(),
-            ownership: "package".into(),
-            status: Compatibility::Native,
-            fingerprint: String::new(),
+    if let Some(o) = ocean {
+        let mask = o.coverage == OceanCoverage::Mask;
+        let mut c = envelope(
+            "water:level".into(),
+            "water.level",
+            "Water level",
+            json!({ "surface_elevation": o.surface, "world_y": o.surface + s.origin[1], "coverage": if mask { "mask" } else { "footprint" },
+                "region": if mask { "samples connected to the footprint edge below the surface (water.bodies = 255)" } else { "terrain footprint" },
+                "fill": "air below the surface becomes water" }),
+            "create",
+            Compatibility::Native,
+        );
+        c.dependencies = vec!["terrain.height".into()];
+        if mask {
+            c.payloads = vec!["water.bodies".into()];
+            summary.warnings.push("Ocean coverage is limited to the water.bodies mask; WorldForger 1.1 ignores the mask and fills the whole footprint.".into());
         }
-        .seal());
+        comps.push(c.seal());
     }
+    if doc.splines.len() > MAX_SPLINES {
+        blocking.push(format!("{} splines; at most {MAX_SPLINES}", doc.splines.len()));
+    }
+    let mut sources = Vec::with_capacity(doc.splines.len());
     for sp in &doc.splines {
-        comps.push(spline_component(sp, s.origin[1]));
+        if let Err(e) = sp.validate() {
+            blocking.push(format!("Spline '{}': {e}", sp.name));
+        }
+        let (c, src) = spline_component(sp, s.origin[1], &doc.project_id, revision);
+        sources.push((sp.id, src));
+        comps.push(c);
+    }
+    for (l, b) in lakes.iter().zip(&lake_bounds) {
+        if let Err(e) = l.validate() {
+            blocking.push(format!("Lake '{}': {e}", l.name));
+        }
+        match (l.enabled, b) {
+            (true, Some(b)) => comps.push(lake_component(l, *b)),
+            (true, None) => summary.warnings.push(format!("Lake '{}' covers no terrain (its seed lies above its surface) and is not exported", l.name)),
+            _ => {}
+        }
+        if l.enabled && l.color.is_some() {
+            summary.unsupported.push(format!("Lake '{}' colour: Roblox water colour is global (use the Roblox terrain settings)", l.name));
+        }
+    }
+    if doc.waterfalls.len() > water::MAX_WATERFALLS {
+        blocking.push(format!("{} waterfalls; at most {}", doc.waterfalls.len(), water::MAX_WATERFALLS));
+    }
+    for w in &doc.waterfalls {
+        if let Err(e) = w.validate() {
+            blocking.push(format!("Waterfall '{}': {e}", w.name));
+        }
+        comps.push(waterfall_component(w));
+    }
+    if doc.meshes.len() > MAX_OBJECTS {
+        blocking.push(format!("{} objects; at most {MAX_OBJECTS}", doc.meshes.len()));
     }
     for m in &doc.meshes {
-        let name = Path::new(&m.path).file_name().map(|n| n.to_string_lossy().into_owned());
-        comps.push(Component {
-            id: format!("mesh:{}", m.id),
-            type_: "geometry.mesh".into(),
-            version: 1,
-            required: false,
-            name: m.name.clone(),
-            transform: Some(Transform { position: m.position, rotation_deg: m.rotation_deg, scale: m.scale }),
-            params: json!({ "visible": m.visible, "rotation_order": "YXZ", "units": "studs" }),
-            payloads: vec![],
-            assets: vec![AssetRef { kind: "mesh/obj".into(), file_name: name, file_crc32: None, roblox_asset_id: None }],
-            dependencies: vec![],
-            import: "create".into(),
-            ownership: "package".into(),
-            status: Compatibility::MissingAsset,
-            fingerprint: String::new(),
+        if let Err(e) = m.validate() {
+            blocking.push(format!("Object '{}': {e}", m.name));
         }
-        .seal());
+        comps.push(object_component(m));
+    }
+    if let Some(r) = &doc.roblox_settings {
+        let bad = r.out_of_range();
+        if !bad.is_empty() {
+            summary.warnings.push(format!("Roblox terrain settings out of range (clamped on import): {}", bad.join(", ")));
+        }
+        comps.push(settings_component(r));
     }
     if !doc.material_rules.is_empty() {
-        comps.push(Component {
-            id: "terrain:material_rules".into(),
-            type_: "terrain.material_rules".into(),
-            version: 1,
-            required: false,
-            name: "Material rules".into(),
-            transform: None,
-            params: json!({ "default": doc.default_material.enum_name(), "rules": doc.material_rules.iter().map(|r| json!({
+        let mut c = envelope(
+            "terrain:material_rules".into(),
+            "terrain.material_rules",
+            "Material rules",
+            json!({ "default": doc.default_material.enum_name(), "rules": doc.material_rules.iter().map(|r| json!({
                 "enabled": r.enabled, "material": r.material.enum_name(), "min_elevation": r.min_elevation, "max_elevation": r.max_elevation,
                 "min_slope_deg": r.min_slope_deg, "max_slope_deg": r.max_slope_deg, "mask": format!("{:?}", r.mask) })).collect::<Vec<_>>() }),
-            payloads: vec!["terrain.materials".into()],
-            assets: vec![],
-            dependencies: vec!["terrain.materials".into()],
-            import: "metadata_only".into(),
-            ownership: "package".into(),
-            status: Compatibility::Baked,
-            fingerprint: String::new(),
-        }
-        .seal());
+            "metadata_only",
+            Compatibility::Baked,
+        );
+        c.payloads = vec!["terrain.materials".into()];
+        c.dependencies = vec!["terrain.materials".into()];
+        comps.push(c.seal());
     }
-    #[allow(unused_mut)] // filled by component exporters below
+    let palette: Vec<&str> = Material::ALL.iter().map(|m| m.enum_name()).collect();
     let mut extra: Vec<ExtraPayload> = Vec::new();
+    if let Some(mb) = materials_base {
+        extra.push(raster_payload("terrain.materials_base", "terrain.materials", "u8 row-major; materials before spline materials; index into extra.palette", &s, mb, json!({ "palette": palette })));
+    }
+    if let Some(b) = &bodies {
+        extra.push(raster_payload("water.bodies", "water.bodies", "u8 row-major", &s, b.clone(), json!({ "values": "0 none, 1-254 lake index, 255 ocean" })));
+    }
     {
-        let ctx = ExportCtx { spec: s, heights: composite.heights(), materials: &mats, bodies: None, splines: &doc.splines, project_id: &doc.project_id, revision: doc.export_revision + 1 };
+        let ctx = ExportCtx { spec: s, heights: composite.heights(), materials: &mats, bodies: bodies.as_deref(), splines: &doc.splines, project_id: &doc.project_id, revision };
         // Component exporters that add payloads hook in here (agent B: vegetation, see docs/wave2-module-boundaries.md).
-        let _ = &ctx;
         // [wave2:B] begin vegetation exporter
         let (veg_comps, veg_payloads) = crate::wfg_vegetation::export_components(doc, &ctx);
         comps.extend(veg_comps);
@@ -541,25 +740,31 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
             Compatibility::Converted => summary.converted.push(line),
             Compatibility::Baked => summary.baked.push(line),
             Compatibility::ReferenceOnly => summary.reference_only.push(line),
-            Compatibility::MissingAsset => summary.missing_assets.push(format!("{} - no Roblox asset ID; the OBJ is not embedded", c.name)),
+            Compatibility::MissingAsset => summary.missing_assets.push(format!("{} - no Roblox asset ID; WorldForger places a placeholder part", c.name)),
             Compatibility::Unsupported => summary.unsupported.push(line),
         }
     }
     summary.baked.push(format!("{} terrain layer(s) composited into terrain.height", doc.layers.len()));
     if height_base.is_some() {
-        summary.baked.push(format!("{} spline(s) applied to terrain.height; terrain.height_base holds the terrain before splines", doc.splines.len()));
+        summary.baked.push(format!(
+            "{} spline(s) applied to terrain.height; terrain.height_base and terrain.materials_base hold the terrain before splines",
+            doc.splines.len()
+        ));
     }
     summary.unsupported.push("Editor-only data not exported: protection and selection masks, layer stack structure, undo history".into());
     if s.spacing != 4.0 {
         summary.warnings.push(format!("Sample spacing is {} studs; Roblox voxels are 4 studs, so the importer resamples.", s.spacing));
     }
+    if s.origin[0].rem_euclid(4.0) != 0.0 || s.origin[2].rem_euclid(4.0) != 0.0 {
+        summary.warnings.push("Origin X/Z is not a multiple of 4 studs; the import is shifted by a sub-voxel amount.".into());
+    }
     let mut caps: BTreeMap<String, Capability> = BTreeMap::new();
     for c in &comps {
         let e = caps.entry(c.type_.clone()).or_insert(Capability { type_: c.type_.clone(), version: c.version, count: 0, required: false });
         e.count += 1;
+        e.version = e.version.max(c.version);
         e.required |= c.required;
     }
-    let palette: Vec<&str> = Material::ALL.iter().map(|m| m.enum_name()).collect();
     let mut payloads = vec![
         PayloadEntry {
             id: "terrain.height".into(),
@@ -612,10 +817,13 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
         });
         offset += e.bytes.len() as u64;
     }
+    if payloads.len() > MAX_PAYLOADS {
+        blocking.push(format!("{} payloads; at most {MAX_PAYLOADS}", payloads.len()));
+    }
     let manifest = Manifest {
         format: "worldforger-world-package".into(),
         schema: [SCHEMA_MAJOR, SCHEMA_MINOR],
-        project: json!({ "id": doc.project_id, "name": project_name, "export_revision": doc.export_revision + 1,
+        project: json!({ "id": doc.project_id, "name": clean_name(project_name), "export_revision": revision,
             "revision_parent": (doc.export_revision > 0).then_some(doc.export_revision),
             "exported_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }),
         generator: json!({ "name": "Astraeus Terrain Studio", "version": env!("CARGO_PKG_VERSION") }),
@@ -638,7 +846,80 @@ pub fn plan(doc: &Document, project_name: &str, composite: &Heightfield, materia
     };
     let json_len = serde_json::to_vec(&manifest).map(|v| v.len()).unwrap_or(0) as u64;
     let estimated_bytes = HEADER_SIZE as u64 + json_len + offset;
-    PackagePlan { manifest, heights, materials: mats, height_base, extra, estimated_bytes }
+    PackagePlan { manifest, heights, materials: mats, height_base, extra, estimated_bytes, blocking, sources }
+}
+
+/// After a successful write: the export revision and each spline's source revision.
+pub fn commit_export(doc: &mut Document, p: &PackagePlan) {
+    doc.export_revision = p.manifest.project["export_revision"].as_u64().unwrap_or(doc.export_revision + 1);
+    for (id, src) in &p.sources {
+        if let Some(s) = doc.splines.iter_mut().find(|s| s.id == *id) {
+            s.source = *src;
+        }
+    }
+}
+
+/// What WorldForger does with a component (export readiness preview).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Native,
+    Converted,
+    MetadataOnly,
+    Unsupported,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Native => "native",
+            Outcome::Converted => "converted",
+            Outcome::MetadataOnly => "metadata only",
+            Outcome::Unsupported => "unsupported",
+        }
+    }
+}
+
+pub struct ReadinessRow {
+    pub name: String,
+    pub type_: String,
+    pub version: u32,
+    pub outcome: Outcome,
+    pub detail: String,
+}
+
+/// One row per component of the plan: what WorldForger 1.2 does with it, plus the 1.1 behaviour
+/// where it differs. Blocking errors are `plan.blocking`.
+pub fn readiness(p: &PackagePlan) -> Vec<ReadinessRow> {
+    p.manifest
+        .components
+        .iter()
+        .map(|c| {
+            let ty = c["type"].as_str().unwrap_or("?").to_string();
+            let version = c["version"].as_u64().unwrap_or(0) as u32;
+            let name = c["name"].as_str().unwrap_or("").to_string();
+            let status: Compatibility = serde_json::from_value(c["status"].clone()).unwrap_or(Compatibility::Unsupported);
+            let bumped = is_spline_type(&ty) && SplineKind::ALL.iter().any(|k| k.component() == (ty.as_str(), version - 1));
+            let (outcome, detail) = match (ty.as_str(), status) {
+                ("water.level", _) if c["params"]["coverage"] == "mask" => (Outcome::Native, "ocean voxels where water.bodies = 255 (1.1 fills the whole footprint)".into()),
+                ("water.level", _) => (Outcome::Native, "ocean voxels over the footprint".into()),
+                ("water.lake", _) if !c["params"]["appearance"].is_null() => (Outcome::Native, "lake voxels; per-lake colour is reported (Roblox water colour is global)".into()),
+                ("water.lake", _) => (Outcome::Native, "lake voxels from water.bodies at its own surface".into()),
+                ("water.river" | "water.stream", _) => (Outcome::Converted, format!("bed baked into terrain; water filled from the spline{}", if bumped { "; 1.2 geometry (1.1 preserves it unbaked)" } else { "" })),
+                (_, Compatibility::Baked) if is_spline_type(&ty) => (Outcome::Converted, format!("baked into terrain, kept as an editable spline{}", if bumped { "; 1.2 geometry (1.1 preserves it unbaked)" } else { "" })),
+                ("water.waterfall", _) => (Outcome::MetadataOnly, "listed in the preview and record; nothing is created".into()),
+                ("object.placement", Compatibility::MissingAsset) => (Outcome::Converted, "no Roblox asset id: a placeholder part is created".into()),
+                ("object.placement", _) => (Outcome::Native, "asset loaded from its Roblox asset id".into()),
+                ("roblox.terrain_settings", _) => (Outcome::Native, "applied on request (clamped; previous values kept for undo)".into()),
+                ("terrain.material_rules", _) => (Outcome::MetadataOnly, "already baked into terrain.materials".into()),
+                ("vegetation.scatter", _) => (Outcome::Converted, "instances generated deterministically from the rules".into()),
+                (_, Compatibility::Native) => (Outcome::Native, String::new()),
+                (_, Compatibility::Converted | Compatibility::Baked | Compatibility::MissingAsset) => (Outcome::Converted, String::new()),
+                (_, Compatibility::ReferenceOnly) => (Outcome::MetadataOnly, String::new()),
+                (_, Compatibility::Unsupported) => (Outcome::Unsupported, String::new()),
+            };
+            ReadinessRow { name, type_: ty, version, outcome, detail }
+        })
+        .collect()
 }
 
 pub fn encode(p: &PackagePlan) -> Vec<u8> {
@@ -662,10 +943,20 @@ pub fn encode(p: &PackagePlan) -> Vec<u8> {
     out
 }
 
-/// Writes the package atomically; the temporary file is fully parsed and verified before it replaces `path`.
+/// Writes the package atomically; the temporary file is fully parsed and verified before it
+/// replaces `path`. Refused while the plan has blocking errors.
 pub fn write(path: &Path, p: &PackagePlan) -> Result<u64, ProjectError> {
+    if !p.blocking.is_empty() {
+        return Err(ProjectError::Corrupt(format!("export blocked: {}", p.blocking.join("; "))));
+    }
     let bytes = encode(p);
-    save_bytes_atomically(path, &bytes, |b| read(b).map(|_| ()).map_err(|e| ProjectError::Corrupt(e.to_string())))?;
+    save_bytes_atomically(path, &bytes, |b| {
+        let pkg = read(b).map_err(|e| ProjectError::Corrupt(e.to_string()))?;
+        match pkg.invalid.first() {
+            Some(i) => Err(ProjectError::Corrupt(format!("component {} would be invalid: {}", i.id, i.reason))),
+            None => Ok(()),
+        }
+    })?;
     Ok(bytes.len() as u64)
 }
 
@@ -690,13 +981,25 @@ impl std::fmt::Display for PackageError {
     }
 }
 
+/// A known component that breaks a per-component rule (§1): reported and preserved, not imported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvalidComponent {
+    pub id: String,
+    pub type_: String,
+    pub version: u32,
+    pub reason: String,
+    pub raw: Value,
+}
+
 /// A parsed, integrity-checked package.
 #[derive(Debug)]
 pub struct Package<'a> {
     pub manifest: Manifest,
+    /// Known components that passed validation (names cleaned: ≤ 80 chars, no control characters).
     pub known: Vec<Component>,
     /// Components whose type or version this reader does not know: (id, type, version, required, raw JSON).
     pub unknown: Vec<(String, String, u32, bool, Value)>,
+    pub invalid: Vec<InvalidComponent>,
     payload_base: usize,
     bytes: &'a [u8],
 }
@@ -712,6 +1015,49 @@ impl<'a> Package<'a> {
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+fn finite_coord(v: f32) -> bool {
+    v.is_finite() && v.abs() <= MAX_ABS_COORD
+}
+
+/// Per-component rules (§1) for the types this reader understands. Returns the cleaned component.
+fn check_component(mut c: Component, settings_seen: &mut bool) -> Result<Component, String> {
+    c.name = clean_name(&c.name);
+    if c.id.is_empty() || c.id.len() > 64 + 16 {
+        return Err("component id must be 1–80 characters".into());
+    }
+    let meta = c.params.get("metadata").or_else(|| c.params.get("spline").and_then(|s| s.get("metadata")));
+    if meta.is_some_and(|m| serde_json::to_vec(m).map_or(0, |v| v.len()) > 64 * 1024) {
+        return Err("metadata exceeds 64 KiB".into());
+    }
+    if let Some(t) = &c.transform
+        && !t.position.iter().chain(&t.rotation_deg).chain(&t.scale).all(|v| finite_coord(*v))
+    {
+        return Err("transform values must be finite and within ±1,000,000".into());
+    }
+    match c.type_.as_str() {
+        t if is_spline_type(t) => {
+            spline_of(&c)?;
+        }
+        "water.lake" => {
+            lake_of(&c)?;
+        }
+        "water.waterfall" => {
+            waterfall_of(&c)?;
+        }
+        "object.placement" | "geometry.mesh" => {
+            object_of(&c)?;
+        }
+        "roblox.terrain_settings" => {
+            settings_of(&c)?;
+            if std::mem::replace(settings_seen, true) {
+                return Err("a second roblox.terrain_settings is ignored".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(c)
 }
 
 /// Parses and validates a package. `known_types` maps component types this reader understands to the
@@ -753,8 +1099,18 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
     if manifest.payloads.len() > MAX_PAYLOADS || manifest.components.len() > MAX_COMPONENTS {
         return Err(PackageError::TooLarge("too many payloads or components".into()));
     }
+    let samples = manifest.world.samples;
+    if samples[0] > MAX_TERRAIN_AXIS || samples[1] > MAX_TERRAIN_AXIS || samples[0] < 2 || samples[1] < 2 {
+        return Err(PackageError::TooLarge(format!("terrain {} × {} samples; each axis must be 2–{MAX_TERRAIN_AXIS}", samples[0], samples[1])));
+    }
     let area = bytes.len() - mend;
     let mut ranges: Vec<(u64, u64, &str)> = Vec::new();
+    let mut ids: Vec<&str> = manifest.payloads.iter().map(|p| p.id.as_str()).collect();
+    ids.sort_unstable();
+    if let Some(w) = ids.windows(2).find(|w| w[0] == w[1]) {
+        return Err(PackageError::Malformed(format!("duplicate payload id {}", w[0])));
+    }
+    let mut masks = 0;
     for p in &manifest.payloads {
         let end = p.offset.checked_add(p.length).ok_or_else(|| mal("payload range overflow"))?;
         if end > area as u64 {
@@ -763,20 +1119,27 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
         let cells = p.dims[0] as u64 * p.dims[1] as u64;
         let elem = match p.kind.as_str() {
             "terrain.heightfield" => Some(4),
-            "terrain.materials" => Some(1),
+            "terrain.materials" | "water.bodies" | "mask.u8" => Some(1),
             _ => None,
         };
         if let Some(e) = elem {
+            if p.dims != samples {
+                return Err(PackageError::Malformed(format!("payload {} is {} × {}, the terrain is {} × {}", p.id, p.dims[0], p.dims[1], samples[0], samples[1])));
+            }
             if cells * e != p.length {
                 return Err(PackageError::Malformed(format!("payload {} length does not match its dimensions", p.id)));
             }
         }
+        if p.kind == "water.bodies" || p.kind == "mask.u8" || p.id.starts_with("mask.") {
+            masks += 1;
+        }
         ranges.push((p.offset, end, &p.id));
     }
-    if let (Some(h), Some(b)) = (manifest.payloads.iter().find(|p| p.id == "terrain.height"), manifest.payloads.iter().find(|p| p.id == "terrain.height_base"))
-        && (h.dims != b.dims || b.kind != "terrain.heightfield")
-    {
-        return Err(mal("terrain.height_base does not match terrain.height"));
+    if masks > MAX_MASKS {
+        return Err(PackageError::TooLarge(format!("{masks} mask payloads; at most {MAX_MASKS}")));
+    }
+    if !manifest.payloads.iter().any(|p| p.id == "terrain.height") {
+        return Err(mal("missing terrain.height"));
     }
     ranges.sort();
     for w in ranges.windows(2) {
@@ -793,9 +1156,29 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
             return Err(PackageError::Checksum(format!("payload {}", p.id)));
         }
     }
+    let mut cids: Vec<&str> = manifest.components.iter().filter_map(|c| c.get("id").and_then(Value::as_str)).collect();
+    cids.sort_unstable();
+    if let Some(w) = cids.windows(2).find(|w| w[0] == w[1]) {
+        return Err(PackageError::Malformed(format!("duplicate component id {}", w[0])));
+    }
+    // Package-wide counts (known and unknown alike).
+    let count = |f: &dyn Fn(&str) -> bool| manifest.components.iter().filter(|c| c.get("type").and_then(Value::as_str).is_some_and(f)).count();
+    for (what, n, max) in [
+        ("splines", count(&is_spline_type), MAX_SPLINES),
+        ("lakes", count(&|t| t == "water.lake"), MAX_LAKES),
+        ("waterfalls", count(&|t| t == "water.waterfall"), water::MAX_WATERFALLS),
+        ("objects", count(&|t| t == "object.placement" || t == "geometry.mesh"), MAX_OBJECTS),
+        ("vegetation layers", count(&|t| t == "vegetation.scatter"), MAX_VEGETATION_LAYERS),
+    ] {
+        if n > max {
+            return Err(PackageError::TooLarge(format!("{n} {what}; at most {max}")));
+        }
+    }
     let mut known = Vec::new();
     let mut unknown = Vec::new();
+    let mut invalid = Vec::new();
     let mut blocked = Vec::new();
+    let mut settings_seen = false;
     for raw in &manifest.components {
         let id = raw.get("id").and_then(Value::as_str).unwrap_or("?").to_string();
         let ty = raw.get("type").and_then(Value::as_str).unwrap_or("?").to_string();
@@ -803,7 +1186,12 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
         let required = raw.get("required").and_then(Value::as_bool).unwrap_or(true);
         let supported = known_types.get(ty.as_str()).is_some_and(|max| ver >= 1 && ver <= *max);
         match (supported, serde_json::from_value::<Component>(raw.clone())) {
-            (true, Ok(c)) => known.push(c),
+            (true, Ok(c)) => match check_component(c, &mut settings_seen) {
+                Ok(c) => known.push(c),
+                Err(reason) if required => blocked.push(format!("{id} ({ty} v{ver}): {reason}")),
+                Err(reason) => invalid.push(InvalidComponent { id, type_: ty, version: ver, reason, raw: raw.clone() }),
+            },
+            (true, Err(e)) if !required => invalid.push(InvalidComponent { id, type_: ty, version: ver, reason: e.to_string(), raw: raw.clone() }),
             _ if required => blocked.push(format!("{id} ({ty} v{ver})")),
             _ => unknown.push((id, ty, ver, required, raw.clone())),
         }
@@ -811,41 +1199,185 @@ pub fn read_with<'a>(bytes: &'a [u8], known_types: &BTreeMap<&str, u32>) -> Resu
     if !blocked.is_empty() {
         return Err(PackageError::UnsupportedRequired(blocked));
     }
-    let spline_count = known.iter().map(|c| c.type_.as_str()).chain(unknown.iter().map(|u| u.1.as_str())).filter(|t| is_spline_type(t)).count();
-    if spline_count > MAX_SPLINES {
-        return Err(PackageError::TooLarge(format!("{spline_count} splines; at most {MAX_SPLINES}")));
+    // The lead's rulings (issues file): an id/uuid mismatch rejects the package.
+    if let Some(i) = invalid.iter().find(|i| i.reason.contains("does not match uuid")) {
+        return Err(PackageError::Malformed(format!("component {}: {}", i.id, i.reason)));
     }
-    for c in known.iter().filter(|c| is_spline_type(&c.type_)) {
-        spline_block_of(c).and_then(|b| spline_from_block(&b, &c.name)).map_err(|e| PackageError::Malformed(format!("spline {}: {e}", c.id)))?;
-    }
-    Ok(Package { manifest, known, unknown, payload_base: mend, bytes })
+    Ok(Package { manifest, known, unknown, invalid, payload_base: mend, bytes })
 }
 
-/// Reader capabilities of this build: every type Astraeus emits, at its current version.
+/// Reader capabilities of this build: every type Terrain Studio 1.2 understands, at its newest version
+/// (spline types at their 1.2 version, `geometry.mesh` v1 read and migrated, vegetation preserved for B).
 pub fn astraeus_types() -> BTreeMap<&'static str, u32> {
-    COMPONENT_TYPES.iter().filter(|t| t.emitted_by_astraeus).map(|t| (t.name, t.version)).collect()
+    COMPONENT_TYPES.iter().filter(|t| t.read_by_astraeus).map(|t| (t.name, t.version)).collect()
 }
 
 pub fn read(bytes: &[u8]) -> Result<Package<'_>, PackageError> {
     read_with(bytes, &astraeus_types())
 }
 
+fn f32s(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+}
+
 /// Heights from the package (validated length).
 pub fn heights(p: &Package) -> Option<Vec<f32>> {
-    Some(p.payload("terrain.height")?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+    Some(f32s(p.payload("terrain.height")?))
 }
 
 /// `terrain.height_base` (terrain before splines), when the package has splines.
 pub fn height_base(p: &Package) -> Option<Vec<f32>> {
-    Some(p.payload("terrain.height_base")?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+    Some(f32s(p.payload("terrain.height_base")?))
 }
 
 pub fn materials<'a>(p: &Package<'a>) -> Option<&'a [u8]> {
     p.payload("terrain.materials")
 }
 
+/// `terrain.materials_base` (materials before spline materials), falling back to `terrain.materials`.
+pub fn materials_base<'a>(p: &Package<'a>) -> Option<&'a [u8]> {
+    p.payload("terrain.materials_base").or_else(|| materials(p))
+}
+
+/// `water.bodies` raster (0 none, 1–254 lake, 255 ocean).
+pub fn bodies<'a>(p: &Package<'a>) -> Option<&'a [u8]> {
+    p.payload("water.bodies")
+}
+
 pub fn full_rect(p: &Package) -> Rect {
     Rect { x0: 0, y0: 0, x1: p.manifest.world.samples[0], y1: p.manifest.world.samples[1] }
+}
+
+/// Ocean (`water.level`): surface elevation and whether coverage is the mask.
+pub fn ocean(p: &Package) -> Option<(f32, bool)> {
+    let c = p.known.iter().find(|c| c.type_ == "water.level")?;
+    Some((num(&c.params, "surface_elevation")?, c.params.get("coverage").and_then(Value::as_str) == Some("mask")))
+}
+
+fn lake_of(c: &Component) -> Result<Lake, String> {
+    let p = &c.params;
+    let uuid = p.get("uuid").and_then(Value::as_str).ok_or("missing uuid")?;
+    if c.id != format!("lake:{uuid}") {
+        return Err(format!("id {} does not match uuid {uuid}", c.id));
+    }
+    let index = p.get("index").and_then(Value::as_u64).ok_or("missing index")?;
+    if !(1..=254).contains(&index) {
+        return Err(format!("lake index {index}; must be 1–254"));
+    }
+    let surface = num(p, "surface_elevation").filter(|v| finite_coord(*v)).ok_or("bad surface_elevation")?;
+    let mut l = Lake::new(0, c.name.clone(), [0.0, 0.0], surface);
+    l.uuid = uuid.into();
+    l.index = index as u8;
+    l.kind = p.get("kind").and_then(Value::as_str).and_then(LakeKind::from_slug).unwrap_or_default();
+    if let Some(b) = p.get("bounds").and_then(Value::as_array).filter(|b| b.len() == 4) {
+        let v: Vec<u32> = b.iter().filter_map(|x| x.as_u64().map(|x| x as u32)).collect();
+        if v.len() == 4 {
+            l.limit = Some([v[0], v[1], v[2], v[3]]);
+        }
+    }
+    let sh = p.get("shoreline").cloned().unwrap_or(Value::Null);
+    l.shoreline = Shoreline { material: material_of(sh.get("material")), width: num(&sh, "width").unwrap_or(0.0), above: num(&sh, "above").unwrap_or(0.0) };
+    l.color = p.get("appearance").and_then(|a| a.get("color")).and_then(|c| serde_json::from_value(c.clone()).ok());
+    if let Some(Value::Object(m)) = p.get("metadata") {
+        l.metadata = m.clone();
+    }
+    l.validate()?;
+    Ok(l)
+}
+
+fn waterfall_of(c: &Component) -> Result<Waterfall, String> {
+    let p = &c.params;
+    let w = Waterfall {
+        id: 0,
+        uuid: p.get("uuid").and_then(Value::as_str).ok_or("missing uuid")?.into(),
+        name: c.name.clone(),
+        position: serde_json::from_value(p.get("position").cloned().unwrap_or(Value::Null)).map_err(|_| "bad position")?,
+        top: num(p, "top").ok_or("bad top")?,
+        bottom: num(p, "bottom").ok_or("bad bottom")?,
+        width: num(p, "width").unwrap_or(0.0),
+        spline: p.get("spline").and_then(Value::as_str).map(String::from),
+        metadata: p.get("metadata").and_then(Value::as_object).cloned().unwrap_or_default(),
+    };
+    w.validate()?;
+    Ok(w)
+}
+
+/// `object.placement` v1, or a migrated `geometry.mesh` v1 (§9.3: uuid = id without `mesh:`,
+/// layer default, asset kind mesh, placeholder 4³). File names are opaque text, never opened.
+fn object_of(c: &Component) -> Result<MeshObject, String> {
+    let t = c.transform.as_ref().ok_or("missing transform")?;
+    let asset = c.assets.first();
+    let mut o = MeshObject::new(0, c.name.clone(), asset.and_then(|a| a.file_name.clone()).unwrap_or_default(), t.position);
+    o.rotation_deg = t.rotation_deg;
+    o.scale = t.scale;
+    o.roblox_asset_id = asset.and_then(|a| a.roblox_asset_id.clone());
+    if c.type_ == "geometry.mesh" {
+        o.uuid = c.id.strip_prefix("mesh:").unwrap_or(&c.id).into();
+        o.visible = c.params.get("visible").and_then(Value::as_bool).unwrap_or(true);
+    } else {
+        let p = &c.params;
+        o.uuid = p.get("uuid").and_then(Value::as_str).ok_or("missing uuid")?.into();
+        if c.id != format!("object:{}", o.uuid) {
+            return Err(format!("id {} does not match uuid {}", c.id, o.uuid));
+        }
+        if let Some(f) = asset.and_then(|a| a.file_name.as_deref())
+            && (f.len() > 255 || f.contains(['/', '\\', ':']) || f == ".." || f.starts_with(".."))
+        {
+            return Err("asset file_name must be a file name only (≤ 255 chars)".into());
+        }
+        o.asset_kind = asset.and_then(|a| AssetKind::from_slug(&a.kind)).unwrap_or_default();
+        o.layer = p.get("layer").and_then(Value::as_str).unwrap_or(objects::DEFAULT_LAYER).into();
+        o.tags = p.get("tags").and_then(|t| serde_json::from_value(t.clone()).ok()).unwrap_or_default();
+        o.pivot = if p.get("pivot").and_then(Value::as_str) == Some("bottom") { Pivot::Bottom } else { Pivot::Origin };
+        let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
+        (o.anchored, o.can_collide, o.cast_shadow) = (flag("anchored"), flag("can_collide"), flag("cast_shadow"));
+        if let Some(ph) = p.get("placeholder") {
+            o.placeholder_size = ph.get("size").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(o.placeholder_size);
+            o.placeholder_color = ph.get("color").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(o.placeholder_color);
+        }
+        o.visible = p.get("metadata").and_then(|m| m.get("visible")).and_then(Value::as_bool).unwrap_or(true);
+    }
+    o.validate()?;
+    Ok(o)
+}
+
+fn settings_of(c: &Component) -> Result<RobloxSettings, String> {
+    let p = &c.params;
+    let d = RobloxSettings::default();
+    let w = p.get("water").cloned().unwrap_or(Value::Null);
+    let g = p.get("grass").cloned().unwrap_or(Value::Null);
+    let r = RobloxSettings {
+        water_color: w.get("color").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(d.water_color),
+        water_transparency: num(&w, "transparency").unwrap_or(d.water_transparency),
+        water_reflectance: num(&w, "reflectance").unwrap_or(d.water_reflectance),
+        wave_size: num(&w, "wave_size").unwrap_or(d.wave_size),
+        wave_speed: num(&w, "wave_speed").unwrap_or(d.wave_speed),
+        decoration: g.get("decoration").and_then(Value::as_bool).unwrap_or(d.decoration),
+        grass_length: num(&g, "length").unwrap_or(d.grass_length),
+        material_colors: p.get("material_colors").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
+    };
+    if ![r.water_transparency, r.water_reflectance, r.wave_size, r.wave_speed, r.grass_length].iter().chain(&r.water_color).all(|v| v.is_finite()) {
+        return Err("settings must be finite".into());
+    }
+    Ok(r)
+}
+
+/// Lakes (`water.lake`), parsed.
+pub fn lakes(p: &Package) -> Vec<Result<Lake, String>> {
+    p.known.iter().filter(|c| c.type_ == "water.lake").map(lake_of).collect()
+}
+
+pub fn waterfalls(p: &Package) -> Vec<Result<Waterfall, String>> {
+    p.known.iter().filter(|c| c.type_ == "water.waterfall").map(waterfall_of).collect()
+}
+
+/// Objects: `object.placement` and migrated `geometry.mesh`, with their record id.
+pub fn objects(p: &Package) -> Vec<(String, Result<MeshObject, String>)> {
+    p.known.iter().filter(|c| c.type_ == "object.placement" || c.type_ == "geometry.mesh").map(|c| (c.id.clone(), object_of(c))).collect()
+}
+
+pub fn terrain_settings(p: &Package) -> Option<RobloxSettings> {
+    p.known.iter().find(|c| c.type_ == "roblox.terrain_settings").and_then(|c| settings_of(c).ok())
 }
 
 #[cfg(test)]
@@ -862,7 +1394,9 @@ mod tests {
         road.points.push(ControlPoint::new(50.0, 0.0, 30.0));
         d.splines.push(road);
         let id = d.alloc_id();
-        d.meshes.push(MeshObject { id, name: "Rock".into(), path: "C:/Users/someone/private/rock.obj".into(), position: [1.0, 2.0, 3.0], rotation_deg: [0.0, 45.0, 0.0], scale: [1.0; 3], visible: true });
+        let mut rock = MeshObject::new(id, "Rock", "C:/Users/someone/private/rock.obj", [1.0, 2.0, 3.0]);
+        rock.rotation_deg = [0.0, 45.0, 0.0];
+        d.meshes.push(rock);
         let comp = d.composite();
         let mut m = Vec::new();
         d.resolve_materials(&comp, d.spec.full_rect(), &mut m);
@@ -879,9 +1413,9 @@ mod tests {
         let pkg = read(&bytes).unwrap();
         let h = heights(&pkg).unwrap();
         assert_eq!(pkg.manifest, p.manifest);
-        assert_eq!(pkg.manifest.schema, [1, 1]);
-        assert_eq!(pkg.known.len(), 3, "water level, road, mesh");
-        assert!(pkg.unknown.is_empty());
+        assert_eq!(pkg.manifest.schema, [1, 2]);
+        assert_eq!(pkg.known.len(), 3, "water level, road, object");
+        assert!(pkg.unknown.is_empty() && pkg.invalid.is_empty(), "{:?}", pkg.invalid);
         assert_eq!(height_base(&pkg).expect("terrain.height_base is written when a spline exists").len(), h.len());
         assert_eq!(pkg.manifest.project["revision_parent"], Value::Null);
         let road = pkg.known.iter().find(|c| c.type_ == "path.road").unwrap();
@@ -892,11 +1426,15 @@ mod tests {
         assert_eq!(h[(47 * 64) as usize], FIXTURE_CORNERS[2]);
         assert_eq!(materials(&pkg).unwrap()[0], Material::Snow.index());
         assert_eq!(pkg.manifest.project["id"], d.project_id.as_str());
-        let mesh = pkg.known.iter().find(|c| c.type_ == "geometry.mesh").unwrap();
+        let mesh = pkg.known.iter().find(|c| c.type_ == "object.placement").unwrap();
         assert_eq!(mesh.assets[0].file_name.as_deref(), Some("rock.obj"));
         let text = String::from_utf8_lossy(&bytes[HEADER_SIZE..HEADER_SIZE + 20000.min(bytes.len() - HEADER_SIZE)]);
         assert!(!text.contains("private"), "no local directories in the package");
         assert_eq!(mesh.status, Compatibility::MissingAsset);
+        assert_eq!(mesh.id, format!("object:{}", d.meshes[0].uuid));
+        assert_eq!(mesh.transform.as_ref().unwrap().rotation_deg, [0.0, 45.0, 0.0]);
+        let (rid, o) = objects(&pkg).remove(0);
+        assert_eq!((rid.as_str(), o.unwrap().uuid), (mesh.id.as_str(), d.meshes[0].uuid.clone()));
     }
 
     #[test]
@@ -974,14 +1512,15 @@ mod tests {
         let bytes = package_of(&d);
         let pkg = read(&bytes).unwrap();
         let got: Vec<Spline> = splines(&pkg).into_iter().map(|s| s.unwrap()).collect();
-        assert_eq!(got.len(), 6);
+        assert_eq!(got.len(), 7);
         for (a, b) in d.splines.iter().zip(&got) {
             let mut b = b.clone();
             b.id = a.id;
+            b.source = a.source;
             assert_eq!(&b, a, "{} survives the 1.1 block", a.name);
         }
         let types: Vec<&str> = pkg.known.iter().filter(|c| c.id.starts_with("spline:")).map(|c| c.type_.as_str()).collect();
-        assert_eq!(types, ["path.road", "path.trail", "water.river", "terrain.ridge", "terrain.valley", "terrain.modifier"]);
+        assert_eq!(types, ["path.road", "path.trail", "water.river", "water.stream", "terrain.ridge", "terrain.valley", "terrain.modifier"]);
         let river = pkg.known.iter().find(|c| c.type_ == "water.river").unwrap();
         assert_eq!(river.params["spline"]["closed"], false);
         assert_eq!(river.params["spline"]["points"][1]["handle_out"], json!({ "x": 5.0, "y": 0.0, "z": 5.0 }));
@@ -1020,7 +1559,7 @@ mod tests {
         let (h, b) = (heights(&pkg).unwrap(), height_base(&pkg).unwrap());
         assert_eq!(b, d.composite_base().heights());
         let s = d.spec;
-        let lines: Vec<(f32, Vec<[f32; 4]>)> = d.splines.iter().map(|sp| (sp.influence_radius() + 0.01, sp.polyline())).collect();
+        let lines: Vec<(f32, Vec<[f32; 6]>)> = d.splines.iter().map(|sp| (sp.influence_radius() + 0.01, sp.polyline())).collect();
         let near = |x: f32, z: f32| {
             lines.iter().any(|(r, pl)| {
                 pl.windows(2).any(|w| {
@@ -1108,27 +1647,36 @@ mod tests {
         let with = |mutate: &dyn Fn(&mut Value)| {
             let mut v = template.clone();
             v["id"] = json!("spline:extra");
+            v["params"]["spline"]["uuid"] = json!("extra");
             mutate(&mut v);
             let mut p = plan(&d, "x", &comp, &mats);
             p.manifest.components.push(v);
             encode(&p)
         };
         let pts = |n: usize| Value::Array((0..n).map(|k| json!({ "x": k as f64, "z": 0.0, "y": 0.0 })).collect());
-        assert!(read(&with(&|v| v["params"]["spline"]["points"] = pts(4096))).is_ok());
-        assert!(matches!(read(&with(&|v| v["params"]["spline"]["points"] = pts(4097))), Err(PackageError::Malformed(m)) if m.contains("4097")));
-        assert!(matches!(read(&with(&|v| v["params"]["spline"]["points"][0]["x"] = json!(2.0e6))), Err(PackageError::Malformed(_))));
-        assert!(matches!(read(&with(&|v| v["params"]["spline"]["kind"] = json!("canal"))), Err(PackageError::Malformed(_))));
+        let invalid = |b: Vec<u8>| read(&b).map(|p| p.invalid.into_iter().map(|i| i.reason).collect::<Vec<_>>()).unwrap();
+        assert!(invalid(with(&|v| v["params"]["spline"]["points"] = pts(4096))).is_empty());
+        assert!(invalid(with(&|v| v["params"]["spline"]["points"] = pts(4097)))[0].contains("4097"), "per-component limit: invalid, preserved");
+        assert_eq!(invalid(with(&|v| v["params"]["spline"]["points"][0]["x"] = json!(2.0e6))).len(), 1);
+        assert_eq!(invalid(with(&|v| v["params"]["spline"]["kind"] = json!("canal"))).len(), 1);
+        assert_eq!(invalid(with(&|v| v["params"]["spline"]["kind"] = json!("stream"))).len(), 1, "kind must match the type");
+        assert_eq!(invalid(with(&|v| v["params"]["spline"]["points"][0]["mode"] = json!("bent"))).len(), 1);
+        assert_eq!(invalid(with(&|v| v["params"]["spline"]["points"][0]["depth"] = json!(5000))).len(), 1);
+        assert!(matches!(read(&with(&|v| v["params"]["spline"]["uuid"] = json!("other"))), Err(PackageError::Malformed(m)) if m.contains("does not match")), "id/uuid mismatch rejects");
         for k in 0..2048 {
             let mut v = template.clone();
             v["id"] = json!(format!("spline:extra-{k}"));
+            v["params"]["spline"]["uuid"] = json!(format!("extra-{k}"));
             p.manifest.components.push(v);
         }
         assert!(matches!(read(&encode(&p)), Err(PackageError::TooLarge(_))), "more than 2048 splines");
         let mut newer = plan(&d, "x", &comp, &mats);
-        newer.manifest.schema = [1, 2];
+        newer.manifest.schema = [1, 3];
         assert!(matches!(read(&encode(&newer)), Err(PackageError::Version(_))));
         newer.manifest.schema = [1, 0];
         assert!(read(&encode(&newer)).is_ok(), "1.0 label accepted");
+        newer.manifest.schema = [1, 1];
+        assert!(read(&encode(&newer)).is_ok(), "1.1 label accepted");
     }
 
     #[test]

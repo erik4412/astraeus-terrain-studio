@@ -166,6 +166,60 @@ impl Waterfall {
     }
 }
 
+/// `roblox.terrain_settings` v1 (§11): global Roblox water appearance and grass decoration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RobloxSettings {
+    pub water_color: [f32; 3],
+    pub water_transparency: f32,
+    pub water_reflectance: f32,
+    pub wave_size: f32,
+    pub wave_speed: f32,
+    pub decoration: bool,
+    pub grass_length: f32,
+    /// Roblox Enum.Material name → colour.
+    #[serde(default)]
+    pub material_colors: std::collections::BTreeMap<String, [f32; 3]>,
+}
+
+impl Default for RobloxSettings {
+    /// Roblox's defaults (WaterColor 12, 84, 92).
+    fn default() -> Self {
+        Self {
+            water_color: [12.0 / 255.0, 84.0 / 255.0, 92.0 / 255.0],
+            water_transparency: 0.3,
+            water_reflectance: 1.0,
+            wave_size: 0.15,
+            wave_speed: 10.0,
+            decoration: true,
+            grass_length: 0.7,
+            material_colors: Default::default(),
+        }
+    }
+}
+
+impl RobloxSettings {
+    /// Out-of-range values, by name (they are clamped by the importer and reported).
+    pub fn out_of_range(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        let unit = |x: f32| x.is_finite() && (0.0..=1.0).contains(&x);
+        if !self.water_color.iter().all(|c| unit(*c)) || !self.material_colors.values().flatten().all(|c| unit(*c)) {
+            v.push("colours");
+        }
+        for (name, x) in [("WaterTransparency", self.water_transparency), ("WaterReflectance", self.water_reflectance), ("WaterWaveSize", self.wave_size)] {
+            if !unit(x) {
+                v.push(name);
+            }
+        }
+        if !(self.wave_speed.is_finite() && (0.0..=100.0).contains(&self.wave_speed)) {
+            v.push("WaterWaveSpeed");
+        }
+        if !(self.grass_length.is_finite() && (0.1..=1.0).contains(&self.grass_length)) {
+            v.push("GrassLength");
+        }
+        v
+    }
+}
+
 fn idx(spec: &TerrainSpec, i: u32, j: u32) -> usize {
     (j * spec.columns + i) as usize
 }

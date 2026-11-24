@@ -12,7 +12,7 @@ pub enum ToolId {
     SelectRect,
     SelectBrush,
     Protect,
-    /// Click-to-place spline of one kind (road, path, river, ridge, valley, custom).
+    /// Click-to-place spline of one kind (road, path, river, stream, ridge, valley, custom).
     Spline(SplineKind),
     Material,
     Objects,
@@ -39,7 +39,7 @@ impl Group {
     }
 }
 
-pub const ALL: [ToolId; 20] = [
+pub const ALL: [ToolId; 21] = [
     ToolId::Sculpt(Tool::RaiseLower),
     ToolId::Sculpt(Tool::Smooth),
     ToolId::Sculpt(Tool::Flatten),
@@ -55,6 +55,7 @@ pub const ALL: [ToolId; 20] = [
     ToolId::Spline(SplineKind::Road),
     ToolId::Spline(SplineKind::Path),
     ToolId::Spline(SplineKind::River),
+    ToolId::Spline(SplineKind::Stream),
     ToolId::Spline(SplineKind::Ridge),
     ToolId::Spline(SplineKind::Valley),
     ToolId::Spline(SplineKind::Custom),
@@ -105,6 +106,7 @@ impl ToolId {
             ToolId::Protect => P,
             ToolId::Spline(SplineKind::Road) => R,
             ToolId::Spline(SplineKind::River) => V,
+            ToolId::Spline(SplineKind::Stream) => Num0,
             ToolId::Spline(SplineKind::Path) => N,
             ToolId::Spline(SplineKind::Ridge) => E,
             ToolId::Spline(SplineKind::Valley) => Y,
@@ -135,7 +137,10 @@ impl ToolId {
             ToolId::Protect => "Paint protection. Ctrl: erase.\nProtected terrain is never changed by sculpting, splines or procedural operations.",
             ToolId::Spline(SplineKind::Road) => "Click to add road points · Enter or double-click finishes · Esc cancels a spline in progress.\nDrag points to move; click the curve to insert a point; Delete removes the selected point.\nRoads grade the terrain to their elevation profile. Splines stay editable until baked.",
             ToolId::Spline(SplineKind::Path) => "Click to add path points · Enter or double-click finishes · Esc cancels a spline in progress.\nDrag points to move; click the curve to insert a point; Delete removes the selected point.\nPaths are narrow roads that grade the terrain. Splines stay editable until baked.",
-            ToolId::Spline(SplineKind::River) => "Click to add river points (upstream first) · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nPoint elevation = water surface. Rivers only carve and are never closed. Water is preview only.",
+            ToolId::Spline(SplineKind::River) => "Click to add river points (upstream first) · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nPoint elevation = water surface. Rivers only carve and are never closed; WorldForger fills their water.",
+            ToolId::Spline(SplineKind::Stream) => "Click to add stream points (upstream first) · Enter or double-click finishes · Esc cancels.
+Drag points to move; click the curve to insert a point.
+A narrow river (own component type): carves a bed with a bank and fills water in Roblox.",
             ToolId::Spline(SplineKind::Ridge) => "Click to add ridge points · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nRidges raise the terrain by Height along the curve. Splines stay editable until baked.",
             ToolId::Spline(SplineKind::Valley) => "Click to add valley points · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nValleys lower the terrain by Depth along the curve. Splines stay editable until baked.",
             ToolId::Spline(SplineKind::Custom) => "Click to add points · Enter or double-click finishes · Esc cancels.\nDrag points to move; click the curve to insert a point.\nRaise, lower or flatten to the profile, chosen in Mode. Splines stay editable until baked.",

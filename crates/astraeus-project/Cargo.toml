@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-astraeus-core = { version = "0.4.0", path = "../astraeus-core" }
+astraeus-core = { version = "0.5.0", path = "../astraeus-core" }
 crc32fast = "1.5.5"
 exr = "1.74.3"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg"] }

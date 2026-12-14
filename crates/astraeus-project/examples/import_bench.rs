@@ -35,7 +35,7 @@ fn main() {
     let t = Instant::now();
     let plan = wfg::plan(&doc, "bench", &comp, &mats);
     let out = dir.join(format!("bench_{n}.wfgworld"));
-    let bytes = wfg::write(&out, &plan).unwrap();
+    let bytes = wfg::write(&out, &plan, astraeus_core::Edition::Pro).unwrap();
     let t_write = t.elapsed();
     let t = Instant::now();
     let data = std::fs::read(&out).unwrap();

@@ -25,6 +25,7 @@ fn inputs_key(app: &EditorApp) -> u64 {
     app.comp_rev.hash(&mut h);
     let d = &app.doc;
     serde_json::to_string(&(d.water_level, d.ocean_coverage, &d.lakes, &d.roblox_settings)).unwrap_or_default().hash(&mut h);
+    app.tide.to_bits().hash(&mut h);
     for s in d.splines.iter().filter(|s| water::fills_water(s)) {
         if let Some((_, pl)) = app.polylines.iter().find(|(id, _)| *id == s.id) {
             for q in pl {
@@ -52,7 +53,8 @@ fn compute(app: &EditorApp) -> (Vec<ColorVertex>, WaterStats) {
     let d = &app.doc;
     let s = d.spec;
     let h = app.comp.heights();
-    let ocean = d.water_level.map(|w| Ocean { surface: w, coverage: d.ocean_coverage });
+    // F45: the tide offset moves only the previewed ocean; the document and exports keep the sea level.
+    let ocean = d.water_level.map(|w| Ocean { surface: w + app.tide, coverage: d.ocean_coverage });
     let mut lakes = d.lakes.clone();
     let (bodies, _) = water::bodies_raster(&s, h, ocean, &mut lakes);
     let rivers: Vec<Vec<astraeus_core::spline::SampleF32>> = d.splines.iter().filter(|sp| water::fills_water(sp)).map(|sp| sp.polyline_f32()).collect();
@@ -102,11 +104,56 @@ fn ground(app: &EditorApp, x: f32, z: f32) -> f32 {
     app.comp.surface_height(x, z).unwrap_or(0.0)
 }
 
+/// Shape coastline (F41, Pro): beach with shallows, or sea cliffs, along the sea level, into the active layer.
+fn coastline(app: &mut EditorApp, ui: &mut egui::Ui) {
+    use astraeus_core::coast::CoastMode;
+    let locked = app.edition().check_feature(astraeus_core::Feature::WaterTools).is_err();
+    theme::collapsing(theme::pro("Shape coastline", locked)).id_salt("coast").show(ui, |ui| {
+        let p = &mut app.coast;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut p.mode, CoastMode::Beach, "Beach and shallows");
+            ui.radio_value(&mut p.mode, CoastMode::Cliffs, "Sea cliffs");
+        });
+        egui::Grid::new("coast_grid").num_columns(2).min_col_width(theme::LABEL_W).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("Band width");
+            drag(ui, &mut p.width, 0.5, 4.0, 2000.0, " studs each side");
+            ui.end_row();
+            if p.mode == CoastMode::Beach {
+                ui.label("Beach slope");
+                drag(ui, &mut p.slope_deg, 0.1, 0.5, 45.0, "°");
+                ui.end_row();
+            } else {
+                ui.label("Cliff height");
+                drag(ui, &mut p.cliff, 0.25, 1.0, 500.0, " studs above the sea");
+                ui.end_row();
+            }
+            ui.label(if p.mode == CoastMode::Beach { "Shallows depth" } else { "Water at the foot" });
+            drag(ui, &mut p.shallows, 0.1, 0.0, 200.0, " studs");
+            ui.end_row();
+        });
+        if ui.add(theme::primary_button(&theme::pro("Apply to the coast", locked))).on_hover_text("Written to the active layer; selection and protection limit it; one undo step").clicked() {
+            if !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::WaterTools)) {
+                return;
+            }
+            let (Some(level), layer) = (app.doc.water_level, app.doc.active_layer) else { return };
+            if let Err(e) = app.doc.editable_layer(layer) {
+                app.notify(e.to_string(), true);
+                return;
+            }
+            let change = astraeus_core::coast::coastline_change(&app.doc.spec, app.comp.heights(), level, &app.coast);
+            let full = app.doc.spec.full_rect();
+            app.edit("Shape coastline", |d| {
+                let _ = d.apply_height_change(layer, full, &change);
+            });
+        }
+    });
+}
+
 pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
     let _ = water_mesh(app); // keep stats current
     let stats = app.water_stats.clone();
     // ---- Ocean ----
-    ui.label(RichText::new("Ocean").strong());
+    theme::section_label(ui, "Ocean");
     let mut has = app.doc.water_level.is_some();
     let mut w = app.doc.water_level.unwrap_or(0.0);
     let mut cov = app.doc.ocean_coverage;
@@ -128,12 +175,29 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
         });
     }
     if has {
-        ui.label(RichText::new(format!("{} ocean samples · {} wet columns in the preview", stats.ocean_samples, stats.wet_columns)).small().color(theme::TEXT_DIM));
+        ui.label(RichText::new(format!("{} ocean samples · {} wet columns in the preview", stats.ocean_samples, stats.wet_columns)).small().color(theme::text_dim()));
+        // Tide preview (F45, Pro): display only.
+        let locked = app.edition().check_feature(astraeus_core::Feature::TidePreview).is_err();
+        ui.horizontal(|ui| {
+            ui.label(theme::pro("Tide preview", locked)).on_hover_text("Shows the sea this much higher or lower. Nothing is changed or exported.");
+            let mut t = app.tide;
+            if ui.add(egui::Slider::new(&mut t, -20.0..=20.0).suffix(" studs")).changed() {
+                if locked {
+                    app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::TidePreview));
+                } else {
+                    app.tide = t;
+                }
+            }
+            if app.tide != 0.0 && ui.small_button("Reset").clicked() {
+                app.tide = 0.0;
+            }
+        });
+        coastline(app, ui);
     }
     ui.separator();
     // ---- Lakes ----
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Lakes").strong());
+        theme::section_label(ui, "Lakes");
         if ui.button("+ Lake at view centre").on_hover_text("Seed at the camera target; surface 3 studs above the terrain there").clicked() {
             let t = app.camera.target;
             let surface = ground(app, t.x, t.z) + 3.0;
@@ -146,6 +210,7 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
             select(ui, "sel_lake", Some(new_id));
         }
     });
+    ui.checkbox(&mut app.lake_click, "Click a basin to fill it").on_hover_text("While on, clicking the terrain adds a lake there, filled up to just below the level where the basin overflows");
     let lake_ids: Vec<(u64, String)> = app.doc.lakes.iter().map(|l| (l.id, l.name.clone())).collect();
     let sel = selected(ui, "sel_lake").filter(|id| lake_ids.iter().any(|(l, _)| l == id));
     ui.horizontal_wrapped(|ui| {
@@ -157,14 +222,14 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     });
     if lake_ids.len() > water::MAX_LAKES {
-        ui.label(RichText::new(format!("{} lakes: a package holds at most {}; export is blocked", lake_ids.len(), water::MAX_LAKES)).color(theme::WARN));
+        ui.label(RichText::new(format!("{} lakes: a package holds at most {}; export is blocked", lake_ids.len(), water::MAX_LAKES)).color(theme::warn()));
     }
     if let Some(id) = sel
         && let Some(l) = app.doc.lakes.iter().find(|l| l.id == id).cloned()
     {
         let mut e = l.clone();
         let mut delete = false;
-        egui::Grid::new("lake").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        egui::Grid::new("lake").num_columns(2).min_col_width(theme::LABEL_W).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Name");
             ui.text_edit_singleline(&mut e.name);
             ui.end_row();
@@ -246,14 +311,14 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
             });
         }
         if stats.lake_samples.iter().any(|(x, n)| *x == id && *n == 0) {
-            ui.label(RichText::new("This lake covers no terrain: its seed lies above its surface. It is not exported.").color(theme::WARN));
+            ui.label(RichText::new("This lake covers no terrain: its seed lies above its surface. It is not exported.").color(theme::warn()));
         }
     }
-    ui.label(RichText::new("A lake fills the connected terrain below its surface from the seed. Shoreline material is baked into the exported materials.").small().color(theme::TEXT_DIM));
+    ui.label(RichText::new("A lake fills the connected terrain below its surface from the seed. Shoreline material is baked into the exported materials.").small().color(theme::text_dim()));
     ui.separator();
     // ---- Waterfalls ----
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Waterfalls").strong());
+        theme::section_label(ui, "Waterfalls");
         if ui.button("+ Waterfall at view centre").clicked() {
             let t = app.camera.target;
             let g = ground(app, t.x, t.z);
@@ -264,6 +329,35 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
             });
         }
     });
+    // Waterfall detector (F43, Pro): steep drops along rivers and streams become waterfalls.
+    let locked = app.edition().check_feature(astraeus_core::Feature::WaterTools).is_err();
+    ui.horizontal(|ui| {
+        let id = egui::Id::unique("fall_detect");
+        let (mut drop, mut run) = ui.ctx().data_mut(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((6.0, 16.0));
+        if ui.button(theme::pro("Detect waterfalls", locked)).on_hover_text("Along every enabled river and stream: a drop of at least this much within this run becomes a waterfall (existing ones nearby are kept)").clicked()
+            && app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::WaterTools))
+        {
+            let found = water::detect_waterfalls(&app.doc.splines, drop, run);
+            let existing: Vec<[f32; 3]> = app.doc.waterfalls.iter().map(|w| w.position).collect();
+            let new: Vec<water::FallCandidate> = found.into_iter().filter(|c| existing.iter().all(|p| (p[0] - c.position[0]).hypot(p[2] - c.position[2]) > c.width.max(8.0))).collect();
+            let n = new.len();
+            if n > 0 {
+                app.edit(&format!("Detect {n} waterfall(s)"), |d| {
+                    for c in new {
+                        let id = d.alloc_id();
+                        let k = d.waterfalls.len() + 1;
+                        d.waterfalls.push(Waterfall { id, uuid: astraeus_core::spline::new_uuid(), name: format!("Waterfall {k}"), position: c.position, top: c.top, bottom: c.bottom, width: c.width, spline: Some(c.spline), metadata: Default::default() });
+                    }
+                });
+            }
+            app.notify(format!("{n} new waterfall(s) found."), false);
+        }
+        ui.label("drop ≥");
+        drag(ui, &mut drop, 0.25, 1.0, 500.0, " studs");
+        ui.label("within");
+        drag(ui, &mut run, 0.5, 1.0, 500.0, " studs");
+        ui.ctx().data_mut(|d| d.insert_temp(id, (drop, run)));
+    });
     let rivers: Vec<(String, String)> = app.doc.splines.iter().filter(|s| s.kind.is_water()).map(|s| (s.uuid.clone(), s.name.clone())).collect();
     let mut remove = None;
     let mut edited: Option<Waterfall> = None;
@@ -272,7 +366,7 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.push_id(wf.id, |ui| {
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut e.name);
-                if ui.small_button("x").on_hover_text("Delete waterfall").clicked() {
+                if ui.small_button("✖").on_hover_text("Delete waterfall").clicked() {
                     remove = Some(wf.id);
                 }
             });
@@ -310,7 +404,7 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
         });
     }
     if !app.doc.waterfalls.is_empty() {
-        ui.label(RichText::new("Waterfalls are metadata only: WorldForger lists them but creates nothing.").small().color(theme::TEXT_DIM));
+        ui.label(RichText::new("Waterfalls are metadata only: WorldForger lists them but creates nothing.").small().color(theme::text_dim()));
     }
     ui.separator();
     // ---- Roblox settings ----
@@ -319,7 +413,7 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
     let cur = app.doc.roblox_settings.clone();
     let mut e = cur.clone().unwrap_or_default();
     if on {
-        egui::Grid::new("rbx").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        egui::Grid::new("rbx").num_columns(2).min_col_width(theme::LABEL_W).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Water colour");
             ui.color_edit_button_rgb(&mut e.water_color);
             ui.end_row();
@@ -341,7 +435,7 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 ui.color_edit_button_rgb(c);
                 ui.label(k.as_str());
-                if ui.small_button("x").clicked() {
+                if ui.small_button("✖").on_hover_text("Delete").clicked() {
                     drop = Some(k.clone());
                 }
             });

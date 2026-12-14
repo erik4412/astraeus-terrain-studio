@@ -1,3 +1,6 @@
 /target
 /dist
 *.tmp
+/astraeus-link-plugin/*.rbxmx
+/exports
+/product-shots

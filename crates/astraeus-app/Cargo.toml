@@ -4,17 +4,21 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-astraeus-core = { version = "0.5.0", path = "../astraeus-core" }
-astraeus-project = { version = "0.5.0", path = "../astraeus-project" }
-astraeus-render = { version = "0.5.0", path = "../astraeus-render" }
+astraeus-core = { version = "0.8.0", path = "../astraeus-core" }
+astraeus-project = { version = "0.8.0", path = "../astraeus-project" }
+astraeus-render = { version = "0.8.0", path = "../astraeus-render" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "persistence"] }
 egui-wgpu = "0.37"
+epaint = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 glam = "0.34.3"
 png = "0.18.1"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
+[features]
+# `cargo build --release --features pro`: the Pro edition, every Pro feature unlocked.
+pro = []
 
 [[bin]]
 name = "astraeus-terrain-studio"

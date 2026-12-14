@@ -30,6 +30,8 @@ pub enum ProjectError {
     Corrupt(String),
     UnsupportedVersion(u32),
     Invalid(astraeus_core::TerrainError),
+    /// The edition (Free) does not include this export.
+    Locked(astraeus_core::Locked),
 }
 
 impl fmt::Display for ProjectError {
@@ -39,6 +41,7 @@ impl fmt::Display for ProjectError {
             Self::Corrupt(m) => write!(f, "not a valid Astraeus project: {m}"),
             Self::UnsupportedVersion(v) => write!(f, "project format version {v} is newer than this build supports"),
             Self::Invalid(e) => write!(f, "project contains invalid terrain: {e}"),
+            Self::Locked(l) => write!(f, "{l}"),
         }
     }
 }

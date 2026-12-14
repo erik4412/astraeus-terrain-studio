@@ -3,15 +3,14 @@
 Native Windows terrain editor for Roblox: multi-format heightmap import,
 layered nondestructive sculpting, masks, editable splines (road, path, river, stream, ridge, valley, custom), water
 (ocean, lakes, waterfalls), Roblox object placement, vegetation layers, Roblox material painting, procedural noise and
-erosion, supporting meshes, and three
+erosion, supporting meshes, and four
 exports: Roblox heightmap + colormap files, a single-file Worldforger world
-package (`.wfgworld`), and a generated Luau fallback module.
+package (`.wfgworld`), a terrain-only Link package (`.astlink`) for the free Astraeus Link Studio plugin
+(`astraeus-link-plugin/`, see `docs/link-package.md`), and a generated Luau fallback module.
 Rust + wgpu + winit + egui (integrated through `eframe` 0.37, which shares one
 wgpu device between the viewport and the UI).
 
-Project records, decisions, test evidence and limitations live in the Obsidian
-vault `C:\Users\Erik\Desktop\Astraeus` (see `Engineering/Editor 0.2 build and test report` and
-`Engineering/Heightmap import and Worldforger package report`).
+Project records and test evidence are kept in a private Obsidian vault; see `docs/` for the public notes.
 
 ## Build (reproducible)
 
@@ -57,18 +56,22 @@ in `tests\fixtures\heightmaps` (checked by `crates/astraeus-project/tests/indepe
 
 ## Workspace
 
-- **Top bar**: File / Edit / View / Terrain / Help menus, undo/redo, shading
-  modes (Shaded, Elevation, Slope, Material), Wire, Contours, Roblox preview,
-  command palette (Ctrl+K), project name with `*` for unsaved changes.
-- **Tool strip** (left, collapsible) grouped as Sculpt, Select, Splines,
-  Materials, Objects; tooltips describe each tool, its modifiers and what it changes.
-- **Right panel** (resizable, collapsible): context properties for the active
-  tool; View, Terrain, History and Performance sections; Layers and Scene below.
-- **Status bar**: dimensions, cursor position/elevation, brush, background jobs
-  with progress and Cancel, messages, fps/CPU.
-- Settings (Ctrl+,): navigation scheme, orbit around the cursor point, zoom
-  speed/inversion, interface scale, autosave interval, undo memory budget.
-  Settings, panel visibility and recent projects persist between sessions.
+- **Top bar**: File / Edit / View / Terrain / Help menus, the **workflow tabs** (Shape, Paint, Roads & Rivers,
+  Water, Plants, Objects, Export), Undo / Redo, **Roblox preview**, the **Export** button, and the project
+  name with `*` for unsaved changes. Picking a tool by shortcut switches to its tab.
+- **Tool column** (left, collapsible from View): the current tab's tools as labelled rows with their shortcut key,
+  plus the tab's one-off actions (Generate: noise / erosion; Heightmaps; Import OBJ mesh). Water, Plants and Export
+  have no tool: clicks in the view only navigate there.
+- **3D view** with a floating toolbar for shading (Shaded, Elevation, Slope, Material), Wire, Contours, Grid,
+  Water and a View menu (standard views, orthographic, contour interval).
+- **Settings panel** (right, resizable, collapsible): the active tool's settings in a card, or the Water,
+  Plants or Export settings; **Layers & Scene** below.
+- **Status bar**: dimensions, cursor position/elevation, brush, background jobs with progress and Cancel,
+  messages, fps/CPU. History and Performance open as windows from the View menu.
+- A **welcome card** over an untouched start terrain offers New terrain, New from heightmap, Open and recent
+  projects.
+- Settings (Ctrl+,): navigation scheme, orbit around the cursor point, zoom speed/inversion, interface scale,
+  autosave interval, undo memory budget. Settings, panel visibility and recent projects persist between sessions.
 
 ## Controls
 
@@ -86,7 +89,7 @@ in `tests\fixtures\heightmaps` (checked by `crates/astraeus-project/tests/indepe
 | Cancel current operation | Esc |
 | Radius / strength | `[` `]` / `-` `=` |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z, Ctrl+Y |
-| Command palette, shortcuts | Ctrl+K, F1 |
+| Command palette, shortcuts (customisable in F1) | Ctrl+P, F1 |
 
 ## Tools
 
@@ -159,8 +162,13 @@ import is recorded in the project (file name, size, CRC-32, settings).
 | PGM | P5 8- and 16-bit, P2 ASCII |
 | BMP, JPEG | 8-bit; JPEG always shows a lossy warning |
 
-Terrain is capped at 2048 samples per axis; larger sources are resampled (the
-window shows the resulting spacing).
+Terrain is capped at 4096 samples per axis — 16,384 × 16,384 studs at 4 studs, Roblox's largest heightmap import
+(4096 × 4096 px) and the `.wfgworld` limit. Larger sources are resampled (the window shows the resulting spacing).
+The 3D view draws at most 2048 points per side; above that it shows every second sample, while editing, picking
+and exports use every sample. New terrain offers square presets from 512 to 16,384 studs.
+
+The standard export's dialog and `_IMPORT.txt` list the exact Size and Position to type into Studio
+(Terrain Editor › Create › Import, Snap to Voxels off).
 
 ## Exports
 
@@ -210,3 +218,7 @@ in the World Forger repository.
 | `astraeus-project` | Project format v1–v5, heightmap decoders and import pipeline, Roblox export, Worldforger package, generated Luau, OBJ loader |
 | `astraeus-render` | wgpu renderer (height/material/mask textures, inspection modes, overlays, water, meshes, reversed-Z), camera, picking |
 | `astraeus-app` | Window, workspace, tools, commands, jobs, autosave, dialogs, self-test |
+
+## License
+
+MIT, see `LICENSE`.

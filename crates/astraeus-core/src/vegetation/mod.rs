@@ -600,6 +600,52 @@ pub fn material_table(names: &[String]) -> [bool; 256] {
     t
 }
 
+/// `format` of a prop set file (`.astprops`, F102).
+pub const PROP_SET_FORMAT: &str = "astraeus-prop-set";
+/// Most layers in one prop set file.
+pub const MAX_PROP_SET_LAYERS: usize = 16;
+
+/// A shareable prop set (F102, Pro): plant/prop layers (species, Roblox asset ids, rules, placement) as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PropSet {
+    pub format: String,
+    pub version: u32,
+    pub name: String,
+    pub layers: Vec<VegetationLayer>,
+}
+
+impl PropSet {
+    pub fn new(name: &str, layers: Vec<VegetationLayer>) -> Self {
+        Self { format: PROP_SET_FORMAT.into(), version: 1, name: clean_name(name), layers }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("prop set serialises")
+    }
+
+    /// Parses and checks a prop set: format/version, at most [`MAX_PROP_SET_LAYERS`] layers, each normalised,
+    /// given a fresh uuid (so loading twice never clashes) and valid per §10.1. Anything else is refused.
+    pub fn from_json(s: &str) -> Result<PropSet, String> {
+        if s.len() > 4 << 20 {
+            return Err("file is larger than 4 MiB".into());
+        }
+        let mut p: PropSet = serde_json::from_str(s).map_err(|e| format!("not a prop set: {e}"))?;
+        if p.format != PROP_SET_FORMAT || p.version != 1 {
+            return Err(format!("unsupported prop set (format {:?} version {})", p.format, p.version));
+        }
+        if p.layers.is_empty() || p.layers.len() > MAX_PROP_SET_LAYERS {
+            return Err(format!("a prop set holds 1–{MAX_PROP_SET_LAYERS} layers, this one {}", p.layers.len()));
+        }
+        p.name = clean_name(&p.name);
+        for l in &mut p.layers {
+            l.uuid = crate::spline::new_uuid();
+            l.normalize();
+            l.validate().map_err(|e| format!("layer {:?}: {e}", l.name))?;
+        }
+        Ok(p)
+    }
+}
+
 /// Layers in generation order (§10.8): priority ascending, then uuid (byte order).
 pub fn sort_order(layers: &[VegetationLayer]) -> Vec<usize> {
     let mut o: Vec<usize> = (0..layers.len()).collect();
@@ -617,6 +663,26 @@ pub fn validate_package(layers: &[VegetationLayer]) -> Result<(), String> {
         return Err(format!("vegetation budgets sum to {total} (limit {MAX_BUDGET_PACKAGE})"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod prop_set_tests {
+    use super::*;
+
+    #[test]
+    fn prop_sets_round_trip_with_fresh_ids_and_refuse_bad_files() {
+        let (layers, _) = presets::scene(presets::Scene::Meadow, 7);
+        let set = PropSet::new("Meadow props", layers.clone());
+        let back = PropSet::from_json(&set.to_json()).unwrap();
+        assert_eq!(back.layers.len(), layers.len());
+        assert!(back.layers.iter().zip(&layers).all(|(a, b)| a.uuid != b.uuid && a.species == b.species && a.rules.slope_deg == b.rules.slope_deg));
+        assert!(PropSet::from_json("{}").is_err());
+        assert!(PropSet::from_json(&set.to_json().replace(PROP_SET_FORMAT, "other")).is_err());
+        let mut bad = set.clone();
+        bad.layers[0].placement.jitter = 3.0; // outside 0–1
+        assert!(PropSet::from_json(&bad.to_json()).is_err(), "invalid layers are refused");
+        assert!(PropSet::from_json(&PropSet::new("x", vec![]).to_json()).is_err());
+    }
 }
 
 #[cfg(test)]

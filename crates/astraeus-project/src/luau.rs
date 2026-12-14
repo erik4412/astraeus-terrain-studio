@@ -220,6 +220,24 @@ function M.describe(): string
 		if META.water_level then string.format(", water level %.2f", META.water_level) else "")
 end
 
+-- Solid occupancy of the voxel with bottom vy under surface S, as Roblox's mesher reads it (same rule as WorldForger's
+-- AstraeusWater.solidOccupancy): the surface crossing toward an empty neighbour lies at the voxel centre + 4 * occupancy,
+-- fitted by least squares over the vertical crossing and the horizontal ones toward lower neighbours (e, w, n, s).
+local function solidOccupancy(S: number, vy: number, e: number, w: number, n: number, s: number): number
+	local c = vy + 2
+	local D = S - c
+	if D <= 0 then return 0 end
+	local a, aa = 0, 0
+	if D < 4 then a, aa = 1, 1 end
+	if e <= c then local g = (S - e) / 4; a += g; aa += g * g end
+	if w <= c then local g = (S - w) / 4; a += g; aa += g * g end
+	if n <= c then local g = (S - n) / 4; a += g; aa += g * g end
+	if s <= c then local g = (S - s) / 4; a += g; aa += g * g end
+	if aa == 0 then return 1 end
+	local o = math.min(D * a / (4 * aa), 1)
+	return if o < 0.002 then 0 else o
+end
+
 -- Writes terrain inside the footprint. Requires { confirm = true }. Existing terrain in the footprint is replaced.
 function M.apply(options)
 	assert(type(options) == "table" and options.confirm == true, "call apply({ confirm = true }) after reviewing describe()")
@@ -248,12 +266,18 @@ function M.apply(options)
 		end
 		for z = 1, ch do
 			for x = 1, cw do
-				local k = (y0 + z - 1) * META.columns + (x0 + x - 1) + 1
+				local xi, yi = x0 + x - 1, y0 + z - 1
+				local k = yi * META.columns + xi + 1
 				local surface = base + heights[k]
+				-- Neighbour surfaces (off the edge: the column itself, i.e. vertical only).
+				local e = if xi + 1 < META.columns then base + heights[k + 1] else surface
+				local w = if xi > 0 then base + heights[k - 1] else surface
+				local n = if yi + 1 < META.rows then base + heights[k + META.columns] else surface
+				local s = if yi > 0 then base + heights[k - META.columns] else surface
 				local m = palette[materials[k]] or Enum.Material.Grass
 				for v = 1, layers do
 					local vy = floorY + (v - 1) * 4
-					local fill = math.clamp((surface - vy) / 4, 0, 1)
+					local fill = solidOccupancy(surface, vy, e, w, n, s)
 					if fill > 0 then
 						mats[x][v][z], occ[x][v][z] = m, fill
 					elseif water and vy < water then

@@ -36,7 +36,37 @@ pub enum Outcome {
     ImportDone { mode: ImportMode, content: LayerContent, name: String, result: Result<(ImportResult, String), String> },
     PackageWritten { path: PathBuf, result: Result<u64, String>, plan: std::sync::Arc<astraeus_project::wfg::PackagePlan> },
     LuauWritten { path: PathBuf, result: Result<u64, String> },
+    LinkWritten { path: PathBuf, result: Result<u64, String> },
+    /// F60: a material rule set loaded (Some) or saved (None), or the error.
+    Rules { loaded: Option<astraeus_core::material::RuleSet>, result: Result<String, String> },
+    /// F69: a material preset loaded (Some) or saved (None), or the error.
+    MaterialPreset { loaded: Option<astraeus_core::material::MaterialPreset>, result: Result<String, String> },
+    /// F102: a saved or loaded prop set.
+    PropSet { loaded: Option<astraeus_core::vegetation::PropSet>, result: Result<String, String> },
+    /// F11: a brush preset loaded (Some) or saved (None), or the error.
+    Preset { loaded: Option<astraeus_core::brush::BrushPreset>, result: Result<String, String> },
+    /// F23: a mask decoded from an image, on the project grid (selection or protection).
+    MaskImage { to_selection: bool, name: String, result: Result<Vec<f32>, String> },
     Cancelled,
+    /// F114: a chosen screenshot file or timelapse folder.
+    CapturePath { path: std::path::PathBuf, timelapse: bool },
+    /// F119: folder for a recorded flythrough.
+    FlythroughDir(std::path::PathBuf),
+    /// F120: chosen before/after HTML file.
+    BeforeAfterPath(std::path::PathBuf),
+    /// F123: one line per exported project (or its error).
+    BatchDone(Vec<Result<String, String>>),
+    /// F125: a reference image resampled to the terrain grid (name, RGBA8) or the error.
+    ReferenceLoaded(Result<(String, Vec<u8>), String>),
+    /// F128: an OBJ's top surface on the terrain grid (name, heights) or the error.
+    ObjHeights(Result<(String, Vec<Option<f32>>), String>),
+    /// F129: an engine export's message or error.
+    EngineExported(Result<String, String>),
+    /// F140: the chosen `.astshare` path, or a shared project read back (project, thumbnail) or the error.
+    SharePath(std::path::PathBuf),
+    ShareOpened(Result<(Box<astraeus_core::Document>, Vec<u8>), String>),
+    /// F122: a project loaded to stitch on a side.
+    StitchLoaded(Result<(Box<astraeus_core::Document>, astraeus_core::document::Side, String), String>),
 }
 
 pub struct Job {

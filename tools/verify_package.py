@@ -41,7 +41,8 @@ SPLINE_TYPES = {
 KNOWN_TYPES = {"water.level": 1, "water.lake": 1, "water.waterfall": 1, "geometry.mesh": 1, "object.placement": 1,
                "terrain.material_rules": 1, "roblox.terrain_settings": 1, "vegetation.scatter": 1}
 for _k, (_t, _v1, _v2) in SPLINE_TYPES.items():
-    KNOWN_TYPES[_t] = _v2
+    KNOWN_TYPES[_t] = _v2 + 1 if _k in ("road", "path") else _v2  # banked road/path (section 5.5a)
+MAX_BANK_PCT = 30
 ASSET_ID = re.compile(r"^[1-9][0-9]{0,15}$")
 ROBLOX_MATERIALS = None  # taken from the package's own palette
 
@@ -69,8 +70,16 @@ def check_spline(c, palette, minor):
     if not isinstance(sp, dict):
         fail("%s: missing params.spline" % c["id"])
     kind = sp.get("kind")
-    if kind not in SPLINE_TYPES or SPLINE_TYPES[kind][0] != c["type"] or c["version"] not in SPLINE_TYPES[kind][1:3] or (minor < 2 and c["version"] != SPLINE_TYPES[kind][1]):
+    settings = sp.get("settings") or {}
+    bank = settings.get("bank_pct", 0) or 0
+    if not (finite(bank, MAX_BANK_PCT) and bank >= 0):
+        fail("%s: settings.bank_pct must be 0-%d" % (c["id"], MAX_BANK_PCT))
+    banked = kind in ("road", "path") and bank > 0 and (settings.get("min_radius", 40) or 0) > 0
+    if kind not in SPLINE_TYPES or SPLINE_TYPES[kind][0] != c["type"] or (minor < 2 and c["version"] != SPLINE_TYPES[kind][1]):
         fail("%s: kind %r does not match %s v%s" % (c["id"], kind, c["type"], c["version"]))
+    # Banking (section 5.5a) is written one version above 1.2 geometry; nothing else may use that version.
+    if (banked and c["version"] != SPLINE_TYPES[kind][2] + 1) or (not banked and c["version"] not in SPLINE_TYPES[kind][1:3]):
+        fail("%s: %s v%s does not match its banking (bank_pct %r)" % (c["id"], c["type"], c["version"], bank))
     if c["id"] != "spline:" + str(sp["uuid"]) or not sp["uuid"] or len(sp["uuid"]) > 64:
         fail("%s: id does not match uuid %r" % (c["id"], sp.get("uuid")))
     if c["required"] is not False or c["import"] not in ("bake_into_terrain", "metadata_only"):
@@ -109,7 +118,7 @@ def check_spline(c, palette, minor):
         uses12 = (kind in ("road", "path", "river", "stream") and edge > 0) or any(
             p.get("mode", "smooth") != "smooth" or (p.get("tangent") == "manual" and (p.get("handle_in") is None or p.get("handle_out") is None))
             or p.get("depth") is not None or p.get("height") is not None for p in pts)
-        if uses12 and c["version"] != SPLINE_TYPES[kind][2]:
+        if uses12 and not banked and c["version"] != SPLINE_TYPES[kind][2]:
             fail("%s: uses 1.2 geometry but is written at v%s" % (c["id"], c["version"]))
     if kind in ("river", "stream") and sp["closed"]:
         fail("%s: rivers and streams are never closed" % c["id"])

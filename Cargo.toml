@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/astraeus-core", "crates/astraeus-project", "crates/astraeus-render", "crates/astraeus-app"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.8.0"
 edition = "2024"
 
 [profile.dev]

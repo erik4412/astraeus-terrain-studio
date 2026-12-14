@@ -64,11 +64,15 @@ pub struct NoiseParams {
     pub lacunarity: f32,
     /// Ridged (1 - |n|) instead of plain fractal noise.
     pub ridged: bool,
+    /// Tileable (F54): `[origin x, origin z, width, length]` of the footprint; the noise repeats with that period,
+    /// so opposite edges match. None = ordinary noise.
+    #[serde(default)]
+    pub tile: Option<[f32; 4]>,
 }
 
 impl Default for NoiseParams {
     fn default() -> Self {
-        Self { seed: 1, feature_size: 400.0, amplitude: 60.0, octaves: 5, persistence: 0.5, lacunarity: 2.0, ridged: false }
+        Self { seed: 1, feature_size: 400.0, amplitude: 60.0, octaves: 5, persistence: 0.5, lacunarity: 2.0, ridged: false, tile: None }
     }
 }
 
@@ -89,8 +93,21 @@ impl NoiseParams {
         Ok(())
     }
 
-    /// Normalised fractal value in [-1, 1] at world (x, z).
+    /// Normalised fractal value in [-1, 1] at world (x, z). Tileable noise blends the value with copies shifted by
+    /// one period: `F = Σ wᵢ·n(x − a·W, z − b·H)` with bilinear weights in the footprint, so F(x0) = F(x0 + W).
     pub fn sample(&self, x: f32, z: f32) -> f32 {
+        let Some([x0, z0, w, h]) = self.tile.filter(|t| t[2] > 0.0 && t[3] > 0.0) else { return self.fractal(x, z) };
+        let u = ((x - x0) / w).clamp(0.0, 1.0);
+        let v = ((z - z0) / h).clamp(0.0, 1.0);
+        let (a, b, c, d) = (self.fractal(x, z), self.fractal(x - w, z), self.fractal(x, z - h), self.fractal(x - w, z - h));
+        let top = a * (1.0 - u) + b * u;
+        let bottom = c * (1.0 - u) + d * u;
+        // Blending lowers the contrast in the middle; rescale by the RMS of the bilinear weights to keep amplitude.
+        let rms = (((1.0 - u).powi(2) + u * u) * ((1.0 - v).powi(2) + v * v)).sqrt().max(0.5);
+        (top * (1.0 - v) + bottom * v) / rms
+    }
+
+    fn fractal(&self, x: f32, z: f32) -> f32 {
         let mut f = 1.0 / self.feature_size;
         let mut a = 1.0;
         let (mut sum, mut norm) = (0.0, 0.0);
@@ -109,6 +126,18 @@ impl NoiseParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tileable_noise_matches_across_opposite_edges() {
+        let p = NoiseParams { feature_size: 64.0, tile: Some([-128.0, -64.0, 256.0, 128.0]), ..Default::default() };
+        for t in [0.0f32, 13.0, 77.0, 120.0] {
+            assert!((p.sample(-128.0, -64.0 + t) - p.sample(128.0, -64.0 + t)).abs() < 1e-4, "left = right at z {t}");
+            assert!((p.sample(-128.0 + t, -64.0) - p.sample(-128.0 + t, 64.0)).abs() < 1e-4, "front = back at x {t}");
+        }
+        let plain = NoiseParams { tile: None, ..p };
+        // Off the lattice (Perlin is 0 on lattice points), one period apart.
+        assert!((plain.sample(-100.3, 7.7) - plain.sample(155.7, 7.7)).abs() > 1e-3, "ordinary noise does not repeat");
+    }
 
     #[test]
     fn deterministic_and_bounded() {

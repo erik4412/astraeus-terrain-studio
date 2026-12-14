@@ -10,6 +10,37 @@ pub struct Stamp {
     pub name: String,
     pub size: u32,
     pub data: Vec<f32>,
+    /// Part of the Pro stamp library (F12).
+    pub pro: bool,
+}
+
+/// How a stamp combines with the terrain (F12). `Add` adds sign × intensity × value. `RaiseTo` / `LowerTo` build the
+/// stamp's shape on the height under its centre and only raise (lower) terrain toward it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StampBlend {
+    #[default]
+    Add,
+    RaiseTo,
+    LowerTo,
+}
+
+impl StampBlend {
+    pub const ALL: [StampBlend; 3] = [StampBlend::Add, StampBlend::RaiseTo, StampBlend::LowerTo];
+    pub fn label(self) -> &'static str {
+        match self {
+            StampBlend::Add => "Add",
+            StampBlend::RaiseTo => "Raise to shape",
+            StampBlend::LowerTo => "Lower to shape",
+        }
+    }
+    /// Change at a sample with current height `h`, centre height `hc` and signed stamp height `s` (studs).
+    pub fn change(self, h: f32, hc: f32, s: f32) -> f32 {
+        match self {
+            StampBlend::Add => s,
+            StampBlend::RaiseTo => (hc + s - h).max(0.0),
+            StampBlend::LowerTo => (hc + s - h).min(0.0),
+        }
+    }
 }
 
 fn smooth(t: f32) -> f32 {
@@ -27,7 +58,11 @@ impl Stamp {
                 data.push(f(u, v).clamp(-1.0, 1.0));
             }
         }
-        Self { name: name.into(), size: n, data }
+        Self { name: name.into(), size: n, data, pro: false }
+    }
+
+    fn generate_pro(name: &str, f: impl Fn(f32, f32) -> f32) -> Self {
+        Self { pro: true, ..Self::generate(name, f) }
     }
 
     pub fn builtins() -> Vec<Stamp> {
@@ -51,6 +86,20 @@ impl Stamp {
                 let across = (-(v / 0.25).powi(2)).exp();
                 along * across
             }),
+            // Pro library (F12): a craggy peak with radial ridges, and a cone with a summit caldera.
+            Self::generate_pro("Mountain", |u, v| {
+                let r = (u * u + v * v).sqrt();
+                let a = v.atan2(u);
+                let cone = (1.0 - r).max(0.0).powf(1.6);
+                let ridges = 0.18 * (a * 5.0).cos().abs() * (1.0 - r).max(0.0) + 0.06 * (a * 13.0 + r * 9.0).sin();
+                ((cone + ridges * cone) * (1.0 - smooth((r - 0.85) / 0.15))).max(0.0)
+            }),
+            Self::generate_pro("Volcano", |u, v| {
+                let r = (u * u + v * v).sqrt();
+                let cone = (1.0 - r).max(0.0).powf(1.3);
+                let caldera = 0.55 * (1.0 - smooth((r - 0.12) / 0.1));
+                (cone - caldera * cone.max(0.6)).max(0.0) * (1.0 - smooth((r - 0.85) / 0.15))
+            }),
         ]
     }
 
@@ -72,7 +121,7 @@ impl Stamp {
                 data.push(bilinear(values, width, height, x, y).clamp(0.0, 1.0));
             }
         }
-        Ok(Self { name: name.into(), size: n, data })
+        Ok(Self { name: name.into(), size: n, data, pro: false })
     }
 
     /// Value at normalised stamp coordinates (u, v) in [-1, 1]; 0 outside.
@@ -129,6 +178,20 @@ mod tests {
         }
         let dome = &Stamp::builtins()[0];
         assert!(dome.sample(0.0, 0.0) > 0.9);
+        let b = Stamp::builtins();
+        let (mountain, volcano) = (b.iter().find(|s| s.name == "Mountain").unwrap(), b.iter().find(|s| s.name == "Volcano").unwrap());
+        assert!(mountain.pro && volcano.pro && !b[0].pro);
+        assert!(mountain.sample(0.0, 0.0) > 0.8, "mountain peaks at the centre");
+        assert!(volcano.sample(0.0, 0.0) < volcano.sample(0.3, 0.0), "volcano has a caldera");
+    }
+
+    #[test]
+    fn blend_modes() {
+        assert_eq!(StampBlend::Add.change(5.0, 0.0, 3.0), 3.0);
+        assert_eq!(StampBlend::RaiseTo.change(5.0, 0.0, 3.0), 0.0, "already above the shape");
+        assert_eq!(StampBlend::RaiseTo.change(1.0, 0.0, 3.0), 2.0);
+        assert_eq!(StampBlend::LowerTo.change(5.0, 0.0, 3.0), -2.0);
+        assert_eq!(StampBlend::LowerTo.change(1.0, 0.0, 3.0), 0.0);
     }
 
     #[test]

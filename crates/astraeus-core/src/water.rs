@@ -179,6 +179,9 @@ pub struct RobloxSettings {
     /// Roblox Enum.Material name → colour.
     #[serde(default)]
     pub material_colors: std::collections::BTreeMap<String, [f32; 3]>,
+    /// Custom material slots (F65, Pro); their colours override `material_colors` on export and in the view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_slots: Vec<crate::material::MaterialSlot>,
 }
 
 impl Default for RobloxSettings {
@@ -193,16 +196,26 @@ impl Default for RobloxSettings {
             decoration: true,
             grass_length: 0.7,
             material_colors: Default::default(),
+            material_slots: Vec::new(),
         }
     }
 }
 
 impl RobloxSettings {
+    /// Material colours as Roblox gets them: `material_colors`, then each slot's colour on its base (later slots win).
+    pub fn effective_colors(&self) -> std::collections::BTreeMap<String, [f32; 3]> {
+        let mut c = self.material_colors.clone();
+        for s in &self.material_slots {
+            c.insert(s.base.enum_name().to_string(), s.color);
+        }
+        c
+    }
+
     /// Out-of-range values, by name (they are clamped by the importer and reported).
     pub fn out_of_range(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
         let unit = |x: f32| x.is_finite() && (0.0..=1.0).contains(&x);
-        if !self.water_color.iter().all(|c| unit(*c)) || !self.material_colors.values().flatten().all(|c| unit(*c)) {
+        if !self.water_color.iter().all(|c| unit(*c)) || !self.effective_colors().values().flatten().all(|c| unit(*c)) {
             v.push("colours");
         }
         for (name, x) in [("WaterTransparency", self.water_transparency), ("WaterReflectance", self.water_reflectance), ("WaterWaveSize", self.wave_size)] {
@@ -501,10 +514,196 @@ pub fn voxel_occupancy(s: f64, w: f64, vy: f64) -> (f64, f64) {
     (solid, liquid)
 }
 
+/// Season palettes (F62): one click recolours the vegetated ground materials through Roblox material colours
+/// (`roblox.terrain_settings.material_colors`). Summer restores Roblox's own colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Season {
+    Spring,
+    Summer,
+    Autumn,
+    Winter,
+}
+
+impl Season {
+    pub const ALL: [Season; 4] = [Season::Spring, Season::Summer, Season::Autumn, Season::Winter];
+    /// Materials a season recolours.
+    pub const MATERIALS: [&'static str; 3] = ["Grass", "LeafyGrass", "Ground"];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Season::Spring => "Spring",
+            Season::Summer => "Summer",
+            Season::Autumn => "Autumn",
+            Season::Winter => "Winter",
+        }
+    }
+
+    /// Colours (0–1) for Grass, LeafyGrass, Ground; None = Roblox defaults.
+    fn colors(self) -> Option<[[u8; 3]; 3]> {
+        match self {
+            Season::Spring => Some([[126, 178, 74], [104, 162, 72], [112, 92, 62]]),
+            Season::Summer => None,
+            Season::Autumn => Some([[172, 140, 62], [156, 96, 42], [118, 80, 46]]),
+            Season::Winter => Some([[206, 214, 210], [188, 198, 194], [150, 146, 142]]),
+        }
+    }
+
+    /// Sets (or, for Summer, removes) the colours of [`Season::MATERIALS`]; other material colours are kept.
+    pub fn apply(self, settings: &mut RobloxSettings) {
+        for (k, name) in Self::MATERIALS.iter().enumerate() {
+            match self.colors() {
+                Some(c) => {
+                    settings.material_colors.insert(name.to_string(), c[k].map(|v| v as f32 / 255.0));
+                }
+                None => {
+                    settings.material_colors.remove(*name);
+                }
+            }
+        }
+    }
+}
+
+/// A waterfall found along a river (F43): world x/z of the lip, top and bottom elevation (relative), width.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallCandidate {
+    pub position: [f32; 3],
+    pub top: f32,
+    pub bottom: f32,
+    pub width: f32,
+    pub spline: String,
+}
+
+/// Waterfall detector (F43): along every enabled river or stream, a drop of at least `min_drop` studs within
+/// `max_run` studs of horizontal travel is a waterfall (one per drop; the search resumes after its foot).
+pub fn detect_waterfalls(splines: &[crate::spline::Spline], min_drop: f32, max_run: f32) -> Vec<FallCandidate> {
+    let mut out = Vec::new();
+    for s in splines.iter().filter(|s| s.enabled && s.kind.is_water()) {
+        let pl = s.polyline();
+        let mut i = 0;
+        while i + 1 < pl.len() {
+            let (mut run, mut best) = (0.0f32, None);
+            for j in i + 1..pl.len() {
+                run += (pl[j][0] - pl[j - 1][0]).hypot(pl[j][1] - pl[j - 1][1]);
+                if run > max_run {
+                    break;
+                }
+                if pl[i][2] - pl[j][2] >= min_drop {
+                    best = Some(j);
+                }
+            }
+            match best {
+                Some(j) => {
+                    let (a, b) = (pl[i], pl[j]);
+                    // A drop spread over several windows continues the previous fall instead of starting a new one.
+                    match out.last_mut().filter(|c: &&mut FallCandidate| c.spline == s.uuid && c.bottom == a[2]) {
+                        Some(prev) => prev.bottom = b[2],
+                        None => out.push(FallCandidate { position: [a[0], a[2], a[1]], top: a[2], bottom: b[2], width: a[3].max(1.0), spline: s.uuid.clone() }),
+                    }
+                    i = j;
+                }
+                None => i += 1,
+            }
+        }
+    }
+    out
+}
+
+/// Lake filler (F44): the level at which the basin holding sample `seed` overflows. A priority flood grows from the
+/// seed through the lowest neighbour first, raising the water level to each sample it takes; the first sample lower
+/// than the level reached (water would run out there), or the terrain edge, ends it. Returns the level relative to the
+/// datum, or `None` when the seed is not in a basin (the water would run off at once).
+pub fn spill_level(spec: &TerrainSpec, heights: &[f32], seed: (u32, u32)) -> Option<f32> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let (c, r) = (spec.columns as usize, spec.rows as usize);
+    if heights.len() != c * r || seed.0 as usize >= c || seed.1 as usize >= r {
+        return None;
+    }
+    // Total order on floats as i32 (the f32::total_cmp transform), so negative heights sort correctly.
+    let key = |h: f32| {
+        let b = h.to_bits() as i32;
+        Reverse(b ^ ((((b >> 31) as u32) >> 1) as i32))
+    };
+    let mut seen = vec![false; c * r];
+    let mut heap = BinaryHeap::new();
+    let s = seed.1 as usize * c + seed.0 as usize;
+    seen[s] = true;
+    heap.push((key(heights[s]), s));
+    let mut level = f32::MIN;
+    while let Some((_, k)) = heap.pop() {
+        let h = heights[k];
+        if h < level - 1e-4 {
+            return (level > heights[s] + 1e-4).then_some(level);
+        }
+        level = level.max(h);
+        let (i, j) = (k % c, k / c);
+        if i == 0 || j == 0 || i == c - 1 || j == r - 1 {
+            return (level > heights[s] + 1e-4).then_some(level); // water reaches the edge and drains off the map
+        }
+        for n in [k - 1, k + 1, k - c, k + c] {
+            if !seen[n] {
+                seen[n] = true;
+                heap.push((key(heights[n]), n));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::spline::{ControlPoint, Spline, SplineKind};
+
+    #[test]
+    fn seasons_recolour_ground_and_summer_restores() {
+        let mut s = RobloxSettings::default();
+        s.material_colors.insert("Rock".into(), [0.5, 0.5, 0.5]);
+        Season::Winter.apply(&mut s);
+        assert_eq!(s.material_colors.len(), 4);
+        assert!(s.material_colors["Grass"][0] > 0.7, "snowy grass");
+        Season::Summer.apply(&mut s);
+        assert_eq!(s.material_colors.keys().collect::<Vec<_>>(), ["Rock"], "other colours kept");
+        // F65: slot colours override the base material's colour; the stored colours are untouched.
+        let slot = |b, c| crate::material::MaterialSlot::new("x", b, c);
+        s.material_slots = vec![slot(crate::Material::Rock, [0.1; 3]), slot(crate::Material::Rock, [0.9; 3])];
+        let e = s.effective_colors();
+        assert_eq!((e["Rock"], s.material_colors["Rock"]), ([0.9; 3], [0.5; 3]), "last slot wins");
+    }
+
+    #[test]
+    fn waterfalls_are_found_at_steep_drops_only() {
+        let mut r = Spline::new(1, SplineKind::River, "r", ControlPoint::new(-100.0, 0.0, 40.0));
+        r.points.push(ControlPoint::new(-2.0, 0.0, 38.0));
+        r.points.push(ControlPoint::new(2.0, 0.0, 10.0)); // 28-stud drop over 4 studs
+        r.points.push(ControlPoint::new(100.0, 0.0, 8.0));
+        let found = detect_waterfalls(std::slice::from_ref(&r), 10.0, 16.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].top - found[0].bottom >= 10.0 && found[0].position[0].abs() < 16.0);
+        assert!(detect_waterfalls(&[r.clone()], 40.0, 16.0).is_empty(), "drop too small");
+        r.enabled = false;
+        assert!(detect_waterfalls(&[r], 10.0, 16.0).is_empty(), "disabled rivers are skipped");
+    }
+
+    #[test]
+    fn spill_level_finds_the_lowest_rim() {
+        let s = spec(); // 16 × 12
+        // A bowl: floor 0 inside columns 4..12 × rows 3..9, rim 10 around it except a notch at 6, ground 2 outside.
+        let h: Vec<f32> = (0..16 * 12)
+            .map(|k| {
+                let (i, j) = (k % 16, k / 16);
+                let inside = (4..12).contains(&i) && (3..9).contains(&j);
+                let rim = (3..13).contains(&i) && (2..10).contains(&j) && !inside;
+                if inside { 0.0 } else if rim { if (i, j) == (7, 2) { 6.0 } else { 10.0 } } else { 2.0 }
+            })
+            .collect();
+        assert_eq!(spill_level(&s, &h, (6, 5)), Some(6.0), "overflows through the notch");
+        let below: Vec<f32> = h.iter().map(|v| v - 50.0).collect();
+        assert_eq!(spill_level(&s, &below, (6, 5)), Some(-44.0), "negative heights order correctly");
+        assert_eq!(spill_level(&s, &h, (0, 0)), None, "outside the bowl: no basin");
+        let flat = vec![5.0; 16 * 12];
+        assert_eq!(spill_level(&s, &flat, (8, 6)), None);
+    }
 
     fn spec() -> TerrainSpec {
         TerrainSpec::from_footprint(64.0, 48.0, 4.0).unwrap() // 16 × 12

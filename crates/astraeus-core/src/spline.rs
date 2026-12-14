@@ -190,10 +190,11 @@ impl SplineKind {
         }
     }
 
-    /// Newest component version of this kind (what a 1.2 reader accepts).
+    /// Newest component version of this kind (banked road/path: one above the 1.2 geometry version, §5.5a).
     pub fn max_version(self) -> u32 {
         match self {
             SplineKind::Stream => 1,
+            k if k.grades() => k.component().1 + 2,
             k => k.component().1 + 1,
         }
     }
@@ -275,14 +276,25 @@ pub struct SplineSettings {
     pub min_radius: f32,
     #[serde(default)]
     pub mode: SplineMode,
+    /// Road/path banking (F80, schema §5.5a): cross-slope in percent at the minimum bend radius or
+    /// tighter, outer edge up. 0 = off.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bank_pct: f32,
     /// Unknown keys, preserved verbatim.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Largest banking cross-slope (§5.5a), in percent.
+pub const MAX_BANK_PCT: f32 = 30.0;
+
 impl Default for SplineSettings {
     fn default() -> Self {
-        Self { max_grade_pct: 12.0, min_radius: 40.0, mode: SplineMode::Raise, extra: BTreeMap::new() }
+        Self { max_grade_pct: 12.0, min_radius: 40.0, mode: SplineMode::Raise, bank_pct: 0.0, extra: BTreeMap::new() }
     }
 }
 
@@ -523,6 +535,9 @@ struct Near {
     w: f32,
     dp: f32,
     ht: f32,
+    /// Banking: interpolated cross-slope and signed lateral distance (+ = left), 0 without banking.
+    bank: f32,
+    lat: f32,
 }
 
 impl Spline {
@@ -585,7 +600,39 @@ impl Spline {
         if !self.settings.max_grade_pct.is_finite() || !self.settings.min_radius.is_finite() {
             return Err("grade and radius limits must be finite".into());
         }
+        if !range(self.settings.bank_pct, MAX_BANK_PCT) {
+            return Err(format!("banking must be 0–{MAX_BANK_PCT}%"));
+        }
         Ok(())
+    }
+
+    /// Whether the road/path banks on curves (§5.5a).
+    pub fn banks(&self) -> bool {
+        self.kind.grades() && self.settings.bank_pct > 0.0 && self.settings.min_radius > 0.0
+    }
+
+    /// Banking cross-slope per polyline sample (§5.5a); empty when the spline does not bank. Positive tilts the
+    /// left side (+normal) down: signed curvature κ from samples k−4, k, k+4 (as the tight-bend check), 0 within
+    /// 4 samples of either end; slope = sign(κ) · bank_pct/100 · clamp(min_radius·|κ|, 0, 1).
+    pub fn bank_slopes(&self, pl: &[Sample]) -> Vec<f32> {
+        if !self.banks() {
+            return Vec::new();
+        }
+        let gap = 4;
+        let mut out = vec![0.0f32; pl.len()];
+        let (b, r) = (self.settings.bank_pct as f64 / 100.0, self.settings.min_radius as f64);
+        for k in gap..pl.len().saturating_sub(gap) {
+            let (p, q, s) = (pl[k - gap], pl[k], pl[k + gap]);
+            let (ax, az, bx, bz, cx, cz) = (p[0] as f64, p[1] as f64, q[0] as f64, q[1] as f64, s[0] as f64, s[1] as f64);
+            let area2 = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+            if area2.abs() < 1e-6 {
+                continue;
+            }
+            let lens = ((bx - ax).hypot(bz - az)) * ((cx - bx).hypot(cz - bz)) * ((ax - cx).hypot(az - cz));
+            let kappa = 2.0 * area2 / lens;
+            out[k] = (kappa.signum() * b * (r * kappa.abs()).min(1.0)) as f32;
+        }
+        out
     }
 
     /// Closed curves wrap the Catmull-Rom neighbours; rivers and streams are never closed and a closed curve needs 3 points.
@@ -630,7 +677,14 @@ impl Spline {
     /// Component type and version this spline is written at (§3 minimum-version rule).
     pub fn component_version(&self) -> (&'static str, u32) {
         let (t, v) = self.kind.component();
-        if self.kind != SplineKind::Stream && self.uses_12_geometry() { (t, v + 1) } else { (t, v) }
+        if self.banks() {
+            // Banking is newer than 1.2 geometry: readers without it preserve the spline instead of drawing it flat.
+            (t, v + 2)
+        } else if self.kind != SplineKind::Stream && self.uses_12_geometry() {
+            (t, v + 1)
+        } else {
+            (t, v)
+        }
     }
 
     /// Sampled centreline (x, z, y, width, depth, height). See the module docs for the exact rules.
@@ -744,9 +798,10 @@ impl Spline {
     fn nearest(&self, spec: &TerrainSpec, rect: Rect, samples: &[Sample]) -> Vec<Near> {
         let w = rect.width() as usize;
         let n = w * rect.height() as usize;
-        let mut best = vec![Near { d: f32::INFINITY, y: 0.0, w: 0.0, dp: 0.0, ht: 0.0 }; n];
+        let mut best = vec![Near { d: f32::INFINITY, y: 0.0, w: 0.0, dp: 0.0, ht: 0.0, bank: 0.0, lat: 0.0 }; n];
         let reach = self.influence_radius();
-        for s in samples.windows(2) {
+        let slopes = self.bank_slopes(samples);
+        for (si, s) in samples.windows(2).enumerate() {
             let (a, b) = (s[0], s[1]);
             let sr = world_rect(spec, a[0].min(b[0]) - reach, a[1].min(b[1]) - reach, a[0].max(b[0]) + reach, a[1].max(b[1]) + reach).intersect(rect);
             if sr.is_empty() {
@@ -764,7 +819,14 @@ impl Spline {
                     let k = (j - rect.y0) as usize * w + (i - rect.x0) as usize;
                     if d < best[k].d {
                         let l = |c: usize| (a[c] as f64 + (b[c] as f64 - a[c] as f64) * t) as f32;
-                        best[k] = Near { d, y: l(2), w: l(3), dp: l(4), ht: l(5) };
+                        let (bank, lat) = match slopes.get(si..si + 2) {
+                            Some(&[c0, c1]) => {
+                                let side = ex * (z - az) - ez * (x - ax);
+                                ((c0 as f64 + (c1 as f64 - c0 as f64) * t) as f32, if side > 0.0 { d } else if side < 0.0 { -d } else { 0.0 })
+                            }
+                            _ => (0.0, 0.0),
+                        };
+                        best[k] = Near { d, y: l(2), w: l(3), dp: l(4), ht: l(5), bank, lat };
                     }
                 }
             }
@@ -804,6 +866,33 @@ impl Spline {
         }
     }
 
+    /// Auto-flatten profile (F80): control-point elevations that follow `ground` (the terrain without this spline at each
+    /// point), averaged over `smooth` neighbours on each side, then limited to the maximum grade between consecutive
+    /// points by chord length. Elevation is linear in the curve parameter, so a strongly uneven segment can still
+    /// exceed the limit locally; the grade check reports that. Closed splines are not limited across the seam.
+    pub fn fit_profile(&self, ground: impl Fn(&ControlPoint) -> f32, smooth: usize) -> Vec<f32> {
+        let p = &self.points;
+        let n = p.len();
+        let raw: Vec<f32> = p.iter().map(ground).collect();
+        let mut y: Vec<f32> = (0..n)
+            .map(|k| {
+                let (a, b) = (k.saturating_sub(smooth), (k + smooth).min(n - 1));
+                raw[a..=b].iter().sum::<f32>() / (b - a + 1) as f32
+            })
+            .collect();
+        let g = (self.settings.max_grade_pct / 100.0).max(0.0);
+        let lim = |a: usize, b: usize| g * ((p[b].x - p[a].x).powi(2) + (p[b].z - p[a].z).powi(2)).sqrt();
+        for k in 1..n {
+            let l = lim(k - 1, k);
+            y[k] = y[k].clamp(y[k - 1] - l, y[k - 1] + l);
+        }
+        for k in (0..n.saturating_sub(1)).rev() {
+            let l = lim(k, k + 1);
+            y[k] = y[k].clamp(y[k + 1] - l, y[k + 1] + l);
+        }
+        y
+    }
+
     /// Applies the modifier to `heights` (row-major over `rect`); `protect` covers the same rect.
     pub fn apply(&self, spec: &TerrainSpec, rect: Rect, heights: &mut [f32], protect: &[f32], samples: &[Sample]) {
         if samples.len() < 2 || rect.is_empty() {
@@ -817,7 +906,11 @@ impl Spline {
             }
             let keep = 1.0 - protect[k].clamp(0.0, 1.0) as f64;
             let h = heights[k] as f64;
-            let new = self.effect(h, q.y as f64, q.d as f64, q.w as f64 * 0.5, q.dp as f64, q.ht as f64);
+            let hw = q.w as f64 * 0.5;
+            // §5.5a: the banked surface tilts across the full-strength zone and stays level beyond it.
+            let full = hw + self.edge_width() as f64;
+            let y = q.y as f64 - q.bank as f64 * (q.lat as f64).clamp(-full, full);
+            let new = self.effect(h, y, q.d as f64, hw, q.dp as f64, q.ht as f64);
             heights[k] = (h + (new - h) * keep) as f32;
         }
     }
@@ -949,6 +1042,49 @@ impl Spline {
         }
     }
 
+    /// River meanders (F42): replaces the control points with the centreline resampled every quarter `wavelength`
+    /// and offset sideways by `amplitude · sin(2π·s/wavelength)` (s = distance from the source), fading in over the
+    /// first and out over the last wavelength so source and mouth stay put. Elevation and width follow the old
+    /// profile; the points use automatic tangents, so the river stays an editable spline. Refuses (returns false)
+    /// a closed spline, one with fewer than 2 points, or a result above [`MAX_SPLINE_POINTS`].
+    pub fn meander(&mut self, amplitude: f32, wavelength: f32) -> bool {
+        if self.closed || self.points.len() < 2 || wavelength.is_nan() || wavelength <= 1.0 || !amplitude.is_finite() {
+            return false;
+        }
+        let pl = self.polyline();
+        let mut acc = vec![0.0f32; pl.len()];
+        for k in 1..pl.len() {
+            acc[k] = acc[k - 1] + (pl[k][0] - pl[k - 1][0]).hypot(pl[k][1] - pl[k - 1][1]);
+        }
+        let total = *acc.last().unwrap_or(&0.0);
+        let step = wavelength * 0.25;
+        let n = (total / step).ceil() as usize + 1;
+        if total <= 0.0 || n > MAX_SPLINE_POINTS {
+            return false;
+        }
+        let mut j = 0;
+        let mut pts = Vec::with_capacity(n);
+        for q in 0..n {
+            let s = (q as f32 * step).min(total);
+            while j + 2 < pl.len() && acc[j + 1] < s {
+                j += 1;
+            }
+            let (a, b) = (pl[j], pl[(j + 1).min(pl.len() - 1)]);
+            let seg = (acc[(j + 1).min(pl.len() - 1)] - acc[j]).max(1e-6);
+            let t = ((s - acc[j]) / seg).clamp(0.0, 1.0);
+            let lerp = |u: usize| a[u] + (b[u] - a[u]) * t;
+            let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+            let len = dx.hypot(dz).max(1e-6);
+            let fade = (s / wavelength).min((total - s) / wavelength).clamp(0.0, 1.0);
+            let off = amplitude * (std::f32::consts::TAU * s / wavelength).sin() * fade;
+            let mut p = ControlPoint::new(lerp(0) - dz / len * off, lerp(1) + dx / len * off, lerp(2));
+            p.width = Some(lerp(3));
+            pts.push(p);
+        }
+        self.points = pts;
+        true
+    }
+
     /// Lowers each point to at most the previous elevation.
     pub fn make_downhill(&mut self) {
         for k in 1..self.points.len() {
@@ -1025,6 +1161,71 @@ pub const NO_MATERIAL: u8 = NO_OVERRIDE;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_profile_follows_the_ground_within_the_grade() {
+        let mut r = Spline::new(1, SplineKind::Road, "r", ControlPoint::new(0.0, 0.0, 0.0));
+        for k in 1..6 {
+            r.points.push(ControlPoint::new(k as f32 * 20.0, 0.0, 0.0));
+        }
+        r.settings.max_grade_pct = 10.0;
+        let ground = |p: &ControlPoint| if p.x >= 60.0 { 30.0 } else { 0.0 }; // a 30-stud cliff
+        let y = r.fit_profile(ground, 0);
+        assert!(y.windows(2).all(|w| (w[1] - w[0]).abs() <= 2.0 + 1e-4), "≤ 10 % over 20-stud chords: {y:?}");
+        assert!(y[0] < y[5] && y[0] >= 0.0 && y[5] <= 30.0, "climbs toward the top");
+        let flat = r.fit_profile(|_| 7.0, 2);
+        assert!(flat.iter().all(|v| (*v - 7.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn banked_road_tilts_inward_on_curves_only() {
+        // Counter-clockwise arc of radius 60 (a left turn): the inside (toward the centre) is the left side.
+        let pts: Vec<(f32, f32, f32)> = (0..=6).map(|k| (k as f32 * 30.0).to_radians()).map(|a| (60.0 * a.cos(), 60.0 * a.sin(), 10.0)).collect();
+        let mut road = sp(SplineKind::Road, &pts);
+        road.falloff = 8.0;
+        road.settings.min_radius = 100.0; // tighter than the minimum radius → full bank
+        assert_eq!(road.component_version(), ("path.road", 2));
+        road.settings.bank_pct = 10.0;
+        assert!(road.banks() && road.validate().is_ok());
+        assert_eq!(road.component_version(), ("path.road", 4), "banked roads are written above the 1.2 geometry version");
+        let (s, h) = run(&road, 0.0, None);
+        let (inside, centre, outside) = (at(&s, &h, 0.0, 54.0), at(&s, &h, 0.0, 60.0), at(&s, &h, 0.0, 66.0));
+        assert!((centre - 10.0).abs() < 0.25, "centre {centre}");
+        assert!(inside < 9.7 && inside > 9.0, "inside lower by ≈ 10 % × 6 studs: {inside}");
+        assert!(outside > 10.3 && outside < 11.0, "outside higher: {outside}");
+        let sl = road.bank_slopes(&road.polyline());
+        assert!(sl[..4].iter().chain(&sl[sl.len() - 4..]).all(|v| *v == 0.0), "no bank within 4 samples of the ends");
+        // Clamped Catmull-Rom end segments curve slightly the other way, so only the interior is checked for sign.
+        assert!(sl.iter().all(|v| v.abs() <= 0.1 + 1e-6) && sl[10..sl.len() - 10].iter().all(|v| (*v - 0.1).abs() < 1e-6), "{sl:?}");
+        // Straight roads never tilt; path banks too; rivers and invalid values do not.
+        let mut straight = sp(SplineKind::Road, &[(-100.0, 0.0, 10.0), (100.0, 0.0, 10.0)]);
+        straight.settings.bank_pct = 10.0;
+        assert!(straight.bank_slopes(&straight.polyline()).iter().all(|v| *v == 0.0));
+        let mut path = sp(SplineKind::Path, &pts);
+        path.settings.bank_pct = 5.0;
+        assert_eq!(path.component_version(), ("path.trail", 3));
+        let mut river = sp(SplineKind::River, &pts);
+        river.settings.bank_pct = 5.0;
+        assert!(!river.banks() && river.bank_slopes(&river.polyline()).is_empty());
+        road.settings.bank_pct = MAX_BANK_PCT + 1.0;
+        assert!(road.validate().is_err());
+    }
+
+    #[test]
+    fn meander_keeps_the_ends_and_swings_in_between() {
+        let mut r = Spline::new(1, SplineKind::River, "r", ControlPoint::new(-200.0, 0.0, 20.0));
+        r.points.push(ControlPoint::new(200.0, 0.0, 0.0));
+        assert!(r.meander(16.0, 80.0));
+        let (a, b) = (r.points.first().unwrap(), r.points.last().unwrap());
+        assert!((a.x + 200.0).abs() < 1e-3 && a.z.abs() < 1e-3 && (b.x - 200.0).abs() < 1.0 && b.z.abs() < 1e-3, "ends stay");
+        let swing = r.points.iter().map(|p| p.z.abs()).fold(0.0, f32::max);
+        assert!((swing - 16.0).abs() < 1.0, "amplitude reached mid-river: {swing}");
+        assert!(r.points.windows(2).all(|w| w[1].y <= w[0].y + 1e-3), "still flows downhill");
+        assert!(r.validate().is_ok());
+        let mut closed = Spline::new(2, SplineKind::Path, "p", ControlPoint::new(0.0, 0.0, 0.0));
+        closed.closed = true;
+        assert!(!closed.meander(8.0, 40.0));
+    }
 
     fn spec() -> TerrainSpec {
         TerrainSpec::from_footprint(256.0, 256.0, 4.0).unwrap()

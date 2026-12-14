@@ -31,10 +31,10 @@ impl EditorApp {
 /// Edits the placement fields of `e` (applied by the caller with the transform).
 pub fn placement_props(ui: &mut egui::Ui, e: &mut MeshObject) {
     ui.separator();
-    ui.label(RichText::new("Roblox placement").strong());
+    theme::section_label(ui, "Roblox placement");
     let key = egui::Id::NULL.with(("asset_text", e.id));
     let mut text = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_else(|| e.roblox_asset_id.clone().unwrap_or_default());
-    egui::Grid::new("placement").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+    egui::Grid::new("placement").num_columns(2).min_col_width(theme::LABEL_W).spacing([8.0, 4.0]).show(ui, |ui| {
         ui.label("Asset id");
         if ui.text_edit_singleline(&mut text).on_hover_text("Roblox asset id (digits only). Empty: WorldForger places a placeholder part").changed() {
             let t = text.trim();
@@ -88,7 +88,7 @@ pub fn placement_props(ui: &mut egui::Ui, e: &mut MeshObject) {
     });
     let t = text.trim();
     if !t.is_empty() && !valid_asset_id(t) {
-        ui.label(RichText::new("Asset ids are 1–16 digits without a leading zero (for example 1234567890).").color(theme::WARN));
+        ui.label(RichText::new("Asset ids are 1–16 digits without a leading zero (for example 1234567890).").color(theme::warn()));
     }
     ui.data_mut(|d| d.insert_temp(key, text));
     e.name = clean_name(&e.name);
@@ -99,7 +99,7 @@ pub fn placement_props(ui: &mut egui::Ui, e: &mut MeshObject) {
             "No asset id: WorldForger creates an anchored placeholder part of the placeholder size × scale and reports a missing asset."
         })
         .small()
-        .color(theme::TEXT_DIM),
+        .color(theme::text_dim()),
     );
 }
 

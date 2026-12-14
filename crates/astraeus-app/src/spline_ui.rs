@@ -54,6 +54,10 @@ impl EditorApp {
 
     pub fn duplicate_spline(&mut self, sid: u64) {
         let Some(src) = self.doc.splines.iter().find(|s| s.id == sid).cloned() else { return };
+        let ed = self.edition();
+        if !self.dialogs.allow(ed.check_splines(self.doc.splines.len() + 1)) {
+            return;
+        }
         let mut new_id = 0;
         self.edit("Duplicate spline", |d| {
             new_id = d.alloc_id();
@@ -65,7 +69,7 @@ impl EditorApp {
                 p.x += 12.0;
                 p.z += 12.0;
             }
-            d.splines.push(s);
+            let _ = d.add_spline(ed, s);
         });
         self.selected_spline = Some(new_id);
         self.selected_point = None;
@@ -81,6 +85,20 @@ impl EditorApp {
                 if let Some(h) = ground.surface_height(p.x, p.z) {
                     p.y = h;
                 }
+            }
+        });
+    }
+
+    /// Auto-flatten (F80): point elevations fitted to the terrain without this spline, smoothed over two
+    /// neighbours each side and kept within the max grade. Points off the terrain keep their elevation.
+    pub fn auto_flatten_spline(&mut self, sid: u64) {
+        let mut without = self.doc.clone();
+        without.splines.retain(|s| s.id != sid);
+        let ground = without.composite();
+        let Some(y) = self.doc.splines.iter().find(|s| s.id == sid).map(|s| s.fit_profile(|p| ground.surface_height(p.x, p.z).unwrap_or(p.y), 2)) else { return };
+        self.modify_spline(sid, "Auto-flatten road", |s| {
+            for (p, y) in s.points.iter_mut().zip(y) {
+                p.y = y;
             }
         });
     }
@@ -124,10 +142,16 @@ enum Cmd {
     Downhill,
     CorrectDownhill,
     Snap,
+    /// Fit the road profile to the terrain within the max grade (F80).
+    AutoFlatten,
     Bake,
     Delete,
     Extend,
     Finish,
+    /// Bridge or tunnel marker over the selected segment (F7).
+    Span(astraeus_core::markers::MarkerKind),
+    /// River meanders: swing amplitude and wavelength in studs (F42).
+    Meander(f32, f32),
 }
 
 fn drag(ui: &mut egui::Ui, v: &mut f32, speed: f64, lo: f32, hi: f32, suffix: &str) {
@@ -166,15 +190,19 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.placing = None;
         }
     });
+    let splines_full = app.edition().check_splines(app.doc.splines.len() + 1).is_err();
     let Some(sid) = app.selected_spline else {
-        ui.label(RichText::new("Click the terrain to start a new spline.").color(theme::TEXT_DIM));
+        let n = astraeus_core::limits::FREE_MAX_SPLINES;
+        let hint = if splines_full { format!("Free includes {n} spline per project. A new spline is 🔒 Pro.") } else { "Click the terrain to start a new spline.".into() };
+        ui.label(RichText::new(hint).color(theme::text_dim()));
         return;
     };
     let Some(sp) = app.doc.splines.iter().find(|s| s.id == sid && s.kind == kind).cloned() else { return };
+    let road_locked = app.edition().check_feature(astraeus_core::Feature::RoadTools).is_err();
     let mut edited = sp.clone();
     let mut cmd: Option<Cmd> = None;
     if app.placing == Some(sid) {
-        ui.label(RichText::new("Placing: click to add points. Enter or double-click finishes, Esc cancels.").color(theme::ACCENT));
+        ui.label(RichText::new("Placing: click to add points. Enter or double-click finishes, Esc cancels.").color(theme::accent()));
     }
     ui.horizontal(|ui| {
         ui.label("Name");
@@ -190,7 +218,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         SplineKind::Custom => (edited.settings.mode == SplineMode::Lower, edited.settings.mode == SplineMode::Raise),
         _ => (false, false),
     };
-    egui::Grid::new("spline").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+    egui::Grid::new("spline").num_columns(2).min_col_width(theme::LABEL_W).spacing([8.0, 5.0]).show(ui, |ui| {
         if kind == SplineKind::Custom {
             ui.label("Mode");
             egui::ComboBox::from_id_salt("spline_mode").selected_text(edited.settings.mode.label()).show_ui(ui, |ui| {
@@ -254,6 +282,11 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.label("Min bend radius");
             drag(ui, &mut edited.settings.min_radius, 0.5, 0.0, 10_000.0, " studs");
             ui.end_row();
+            // F80 (Pro): Free can only lower an existing value, so a Pro project can still be made flat.
+            ui.label(theme::pro("Banking", road_locked)).on_hover_text("Cross-slope on curves, outer edge up: the full value at the min bend radius or tighter, less on gentler bends. 0 = off");
+            let hi = if road_locked { edited.settings.bank_pct } else { astraeus_core::spline::MAX_BANK_PCT };
+            ui.add_enabled_ui(!road_locked || edited.settings.bank_pct > 0.0, |ui| drag(ui, &mut edited.settings.bank_pct, 0.1, 0.0, hi, " %"));
+            ui.end_row();
         }
     });
     if let Some((_, d)) = app.diags.iter().find(|(id, _)| *id == sid) {
@@ -266,13 +299,20 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             if d.min_radius.is_finite() { format!(" · tightest bend {:.0} studs", d.min_radius) } else { String::new() }
         ));
         let (ty, ver) = sp.component_version();
-        ui.label(RichText::new(format!("Exports as {ty} v{ver}{}", if sp.kind != SplineKind::Stream && ver > sp.kind.component().1 { " (1.2 geometry: WorldForger 1.1 preserves it without drawing)" } else { "" })).small().color(theme::TEXT_DIM));
+        let note = if sp.banks() {
+            " (banked: WorldForger 1.20 keeps it without drawing; the exported terrain is banked)"
+        } else if sp.kind != SplineKind::Stream && ver > sp.kind.component().1 {
+            " (1.2 geometry: WorldForger 1.1 preserves it without drawing)"
+        } else {
+            ""
+        };
+        ui.label(RichText::new(format!("Exports as {ty} v{ver}{note}")).small().color(theme::text_dim()));
         let warn = |ui: &mut egui::Ui, t: String| {
-            ui.label(RichText::new(t).color(theme::WARN));
+            ui.label(RichText::new(t).color(theme::warn()));
         };
         let (steep, bends, uphill, cross) = (d.count(IssueKind::SteepGrade), d.count(IssueKind::TightBend), d.count(IssueKind::Uphill), d.count(IssueKind::SelfIntersection));
         if steep > 0 {
-            warn(ui, format!("{steep} segment(s) steeper than the max grade (red)"));
+            warn(ui, format!("{steep} segment(s) steeper than the max grade (red){}", if kind.grades() { "; Auto-flatten fits the profile to the grade" } else { "" }));
         }
         if bends > 0 {
             warn(ui, format!("{bends} sample(s) in bends tighter than the minimum radius (orange)"));
@@ -290,7 +330,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             warn(ui, format!("Very large effect: about {} voxel columns × {} layers exceeds the 64 M budget", d.voxel_columns, d.voxel_layers));
         }
         if d.self_intersection_skipped {
-            ui.label(RichText::new("Self-intersection is not checked for curves this long.").small().color(theme::TEXT_DIM));
+            ui.label(RichText::new("Self-intersection is not checked for curves this long.").small().color(theme::text_dim()));
         }
     }
     ui.label(
@@ -301,7 +341,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             _ => "Elevation is a reference only; the effect is Height / Depth.",
         })
         .small()
-        .color(theme::TEXT_DIM),
+        .color(theme::text_dim()),
     );
     egui::Grid::new("points").num_columns(6).striped(true).spacing([6.0, 3.0]).show(ui, |ui| {
         for h in ["#", "X", "Z", "Elevation", "Width", ""] {
@@ -321,7 +361,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             if ui.add(egui::DragValue::new(&mut w).range(0.0..=4096.0).speed(0.25).max_decimals(2)).changed() {
                 p.width = Some(w);
             }
-            if ui.small_button("x").on_hover_text("Delete point").clicked() {
+            if ui.small_button("✖").on_hover_text("Delete point").clicked() {
                 remove = Some(k);
             }
             ui.end_row();
@@ -429,7 +469,7 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         if ui.button("Reverse").on_hover_text("Reverse the direction of travel").clicked() {
             cmd = Some(Cmd::Reverse);
         }
-        if ui.button("Duplicate").clicked() {
+        if ui.button(theme::pro("Duplicate", splines_full)).clicked() {
             cmd = Some(Cmd::Duplicate);
         }
         if kind.is_water() && ui.button("Make downhill").on_hover_text("Lower each point to at most the previous elevation").clicked() {
@@ -441,6 +481,9 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         if ui.button("Snap to terrain").on_hover_text("Set every point's elevation to the terrain under it (without this spline)").clicked() {
             cmd = Some(Cmd::Snap);
         }
+        if kind.grades() && ui.button(theme::pro("Auto-flatten", road_locked)).on_hover_text("Fit the point elevations to the terrain under the road, smoothed and kept within the max grade").clicked() {
+            cmd = Some(Cmd::AutoFlatten);
+        }
         if ui.button("Bake into layer").on_hover_text("Write this spline's terrain change into the active layer and remove the spline").clicked() {
             cmd = Some(Cmd::Bake);
         }
@@ -448,6 +491,35 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
             cmd = Some(Cmd::Delete);
         }
     });
+    // River meanders (F42, Pro): resample the river with sideways swings; stays an editable spline.
+    if kind.is_water() {
+        let locked = app.edition().check_feature(astraeus_core::Feature::WaterTools).is_err();
+        let id = egui::Id::unique("meander");
+        let (mut amp, mut wl) = ui.ctx().data_mut(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((sp.width.max(4.0) * 1.5, sp.width.max(4.0) * 8.0));
+        ui.horizontal(|ui| {
+            if ui.button(theme::pro("Add meanders", locked)).on_hover_text("Replaces the points with a winding course from source to mouth (ends stay put, elevations follow the old profile). Undo restores the old points.").clicked() {
+                cmd = Some(Cmd::Meander(amp, wl));
+            }
+            ui.label("swing");
+            drag(ui, &mut amp, 0.25, 0.5, 2000.0, " studs");
+            ui.label("every");
+            drag(ui, &mut wl, 0.5, 4.0, 8000.0, " studs");
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(id, (amp, wl)));
+    }
+    // Bridge and tunnel markers (F7, Pro) over the segment from the selected point to the next.
+    if matches!(kind, SplineKind::Road | SplineKind::Path) {
+        let seg = app.selected_point.filter(|k| k + 1 < sp.points.len());
+        let locked = app.edition().check_feature(astraeus_core::Feature::Markers).is_err();
+        ui.horizontal(|ui| {
+            for mk in [astraeus_core::markers::MarkerKind::Bridge, astraeus_core::markers::MarkerKind::Tunnel] {
+                let label = theme::pro(&format!("{} here", mk.label()), locked);
+                if ui.add_enabled(seg.is_some(), egui::Button::new(label)).on_disabled_hover_text("Select a point that has a next point").on_hover_text("Marker data over the segment from the selected point to the next; terrain is not changed").clicked() {
+                    cmd = Some(Cmd::Span(mk));
+                }
+            }
+        });
+    }
     if cmd.is_none() && edited != sp && edited.validate().is_ok() {
         app.live(&format!("Edit {}", sp.name), |d| {
             if let Some(s) = d.splines.iter_mut().find(|s| s.id == sid) {
@@ -461,6 +533,42 @@ pub fn spline_props(app: &mut EditorApp, ui: &mut egui::Ui) {
         Some(Cmd::Downhill) => app.modify_spline(sid, "Make river downhill", Spline::make_downhill),
         Some(Cmd::CorrectDownhill) => app.modify_spline(sid, "Correct river downhill", |s| s.correct_downhill(0.25)),
         Some(Cmd::Snap) => app.snap_spline_to_terrain(sid),
+        Some(Cmd::AutoFlatten) => {
+            if app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::RoadTools)) {
+                app.auto_flatten_spline(sid);
+            }
+        }
+        Some(Cmd::Meander(amp, wl)) => {
+            if !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::WaterTools)) {
+                return;
+            }
+            let mut ok = false;
+            app.modify_spline(sid, "Add meanders", |s| ok = s.meander(amp, wl));
+            if !ok {
+                app.notify("Meanders need an open river with at least 2 points, and would need too many points at this spacing.", true);
+            }
+            app.selected_point = None;
+        }
+        Some(Cmd::Span(mk)) => {
+            if !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::Markers)) {
+                return;
+            }
+            let Some(k) = app.selected_point else { return };
+            let (a, b) = (&sp.points[k], &sp.points[k + 1]);
+            let width = a.width.unwrap_or(sp.width);
+            let span = astraeus_core::markers::Span { end: [b.x, b.y, b.z], width, height: astraeus_core::markers::DEFAULT_SPAN_HEIGHT, spline: Some(sp.uuid.clone()) };
+            let mut id = 0;
+            app.edit(&format!("Add {}", mk.label().to_lowercase()), |d| {
+                id = d.alloc_id();
+                let mut m = astraeus_core::markers::Marker::new(id, mk, astraeus_core::markers::next_name(&d.markers, mk), [a.x, a.y, a.z]);
+                m.span = Some(span);
+                if m.validate().is_ok() && d.markers.len() < astraeus_core::markers::MAX_MARKERS {
+                    d.markers.push(m);
+                }
+            });
+            app.selected_marker = Some(id);
+            app.notify(format!("{} added over point {}–{}; edit it in Objects › Markers.", mk.label(), k + 1, k + 2), false);
+        }
         Some(Cmd::Bake) => app.bake_spline(sid),
         Some(Cmd::Extend) => {
             app.placing = Some(sid);

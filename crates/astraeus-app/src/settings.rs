@@ -34,6 +34,10 @@ pub struct Settings {
     pub left_panel: bool,
     pub right_panel: bool,
     pub layers_panel: bool,
+    /// Custom shortcuts (F115): command label → "Ctrl+Shift+K", empty = removed.
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// Light interface theme (F116); the 3D view keeps its own backdrop.
+    pub light_theme: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +54,8 @@ impl Default for Settings {
             left_panel: true,
             right_panel: true,
             layers_panel: true,
+            shortcuts: Default::default(),
+            light_theme: false,
         }
     }
 }
@@ -67,6 +73,27 @@ impl Settings {
         self.ui_scale = fix(self.ui_scale, 0.75, 2.0, d.ui_scale);
         self.autosave_minutes = fix(self.autosave_minutes, 0.0, 60.0, d.autosave_minutes);
         self.undo_budget_mb = self.undo_budget_mb.clamp(64, 16_384);
+        self.shortcuts.retain(|k, v| k.len() <= 80 && (v.is_empty() || crate::app::parse_shortcut(v).is_some()));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{parse_shortcut, shortcut_text};
+
+    #[test]
+    fn custom_shortcuts_round_trip_and_bad_ones_are_dropped() {
+        for s in ["Ctrl+P", "Ctrl+Shift+K", "Alt+5", "F11", "Shift+Delete"] {
+            assert_eq!(shortcut_text(&parse_shortcut(s).unwrap()), s);
+        }
+        assert!(parse_shortcut("Ctrl+NoSuchKey").is_none() && parse_shortcut("Ctrl+").is_none());
+        let mut st = Settings::default();
+        st.shortcuts.insert("Undo".into(), "Ctrl+U".into());
+        st.shortcuts.insert("Redo".into(), "".into());
+        st.shortcuts.insert("Bad".into(), "Hyper+Q".into());
+        let st = st.sanitized();
+        assert_eq!((st.shortcuts.len(), st.shortcuts.contains_key("Bad")), (2, false));
     }
 }

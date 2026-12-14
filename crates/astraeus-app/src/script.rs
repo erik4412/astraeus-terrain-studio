@@ -76,6 +76,7 @@ const RAMP: &[(f32, f32)] = &[(-300.0, 500.0), (100.0, 500.0)];
 const STAMP: &[(f32, f32)] = &[(-750.0, -150.0)];
 const RECT: &[(f32, f32)] = &[(-850.0, 400.0), (-650.0, 600.0)];
 const MESH_DRAG: &[(f32, f32)] = &[(0.0, 0.0), (220.0, 330.0)];
+const FOOTPATH: &[(f32, f32)] = &[(-900.0, 0.0), (-700.0, 40.0), (-500.0, 0.0)];
 
 fn steps() -> Vec<Step> {
     let s = |name, frames, input| Step { name, frames, input };
@@ -87,6 +88,7 @@ fn steps() -> Vec<Step> {
         s("pan", 40, Input::Pan),
         s("zoom", 20, Input::Zoom),
         s("check navigation", 2, Input::Idle),
+        s("help window", 9, Input::Idle),
         s("raise mountain A", 150, stroke(MOUNTAIN_A, false, false)),
         s("raise mountain B", 120, stroke(MOUNTAIN_B, false, false)),
         s("clay", 40, stroke(DETAIL, false, false)),
@@ -113,6 +115,8 @@ fn steps() -> Vec<Step> {
         s("stamp", 2, Input::Clicks { points: STAMP }),
         s("rect select", 30, stroke(RECT, false, false)),
         s("layer visibility", 2, Input::Idle),
+        s("path painter", 40, stroke(FOOTPATH, false, false)),
+        s("flythrough", 60, Input::Idle),
         s("mesh import", 300, Input::Idle),
         s("mesh drag", 40, stroke(MESH_DRAG, false, false)),
         s("import cancel", 900, Input::Idle),
@@ -122,6 +126,7 @@ fn steps() -> Vec<Step> {
         s("save and reopen", 3, Input::Idle),
         s("export", 3, Input::Idle),
         s("export package", 3, Input::Idle),
+        s("export link", 3, Input::Idle),
         s("revision 2 package", 3, Input::Idle),
         s("export luau", 3, Input::Idle),
         s("end", 1, Input::Idle),
@@ -268,7 +273,7 @@ impl Script {
             let mut m = Vec::new();
             fx.resolve_materials(&fc, fx.spec.full_rect(), &mut m);
             let s = ExportSettings { min_height: 0.0, max_height: 200.0, resolution: Resolution::Native, colormap: true };
-            let ctx = astraeus_project::ExportContext { terrain: fx.spec, water_level: None, layers: 1, splines: 0, meshes: 0 };
+            let ctx = astraeus_project::ExportContext { terrain: fx.spec, water_level: None, layers: 1, splines: 0, meshes: 0, edition: astraeus_core::Edition::Pro };
             let r = astraeus_project::export::prepare(&fc, &m, &s)
                 .and_then(|img| astraeus_project::export::write_export(&self.dir.join("fixture.png"), &img, &s, &ctx).map_err(|e| e.to_string()));
             self.check("export orientation fixture", r.is_ok(), format!("{:?}", r.map(|r| (r.width_px, r.height_px))));
@@ -325,6 +330,7 @@ impl Script {
         let sc = self.scale;
         let tool = crate::app::Command::Tool;
         match name {
+            "help window" => app.request(crate::app::Command::Help),
             "import heightmap" => {
                 self.import_phase = 0;
                 app.import_file_chosen(ImportMode::NewProject, self.dir.join("demo_heightmap_16bit.png"));
@@ -553,7 +559,72 @@ impl Script {
                 self.check("hiding a layer removes its effect; showing restores it exactly", hidden && bits(&app.comp) == before, "");
                 self.check("hidden layers refuse edits", refuse, "");
             }
+            "path painter" => {
+                app.run(tool(ToolId::PathPaint));
+                app.path_paint = crate::viewport::PathPaint { width: 8.0 * sc.max(0.5), softness: 6.0, material: Some(Material::Cobblestone) };
+                self.mark = Some(bits(&app.comp));
+                app.take_compare_snapshot(); // F112: compared after the path is painted
+                // F114: a transparent-background capture of the 3D view, checked in the next step.
+                app.capture.background = crate::capture::Background::Transparent;
+                app.capture.shot = Some(self.dir.join("capture.png"));
+            }
+            "flythrough" => {
+                // F119: record a 1-second flythrough (30 frames) that ends at the current view; checked at "mesh import".
+                let c = &app.camera;
+                let end = astraeus_core::document::CameraBookmark { name: String::new(), target: c.target.into(), yaw: c.yaw, pitch: c.pitch, distance: c.distance, ortho: c.ortho };
+                let start = astraeus_core::document::CameraBookmark { yaw: c.yaw - 0.6, distance: c.distance * 1.3, ..end.clone() };
+                (app.doc.flythrough, app.doc.flythrough_seconds) = (vec![start, end], 1.0);
+                let fly = self.dir.join("fly");
+                std::fs::create_dir_all(&fly).ok();
+                app.fly = Some((std::time::Instant::now(), Some((fly, 0, 30))));
+                // F120: a before/after slider page from the path painter's snapshot (taken in "path painter").
+                app.ba_export = Some(self.dir.join("before-after.html"));
+                app.share_export = Some(self.dir.join("demo.astshare")); // F140
+                // F125: a solid red reference image at full opacity shows in the recorded frames.
+                let s = app.doc.spec;
+                app.renderer.upload_reference(&app.rs.queue, &[255u8, 0, 0, 255].repeat(s.sample_count()));
+                (app.reference, app.view.reference_opacity) = (Some("red".into()), 1.0);
+            }
             "mesh import" => {
+                let frames = std::fs::read_dir(self.dir.join("fly")).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("fly_")).count()).unwrap_or(0);
+                self.check("flythrough: a recording writes one PNG per frame and then stops", frames == 30 && app.fly.is_none(), format!("{frames} frames"));
+                let red = std::fs::File::open(self.dir.join("fly").join("fly_00030.png")).ok().and_then(|f| {
+                    let mut r = png::Decoder::new(std::io::BufReader::new(f)).read_info().ok()?;
+                    let mut buf = vec![0; r.output_buffer_size()?];
+                    let info = r.next_frame(&mut buf).ok()?;
+                    let px = &buf[..info.buffer_size()];
+                    Some(px.chunks(4).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count() as f32 / (px.len() / 4) as f32)
+                });
+                self.check("reference image overlay is drawn over the terrain", red.is_some_and(|r| r > 0.05), format!("{red:?} of the frame red"));
+                (app.reference, app.view.reference_opacity) = (None, 0.0);
+                let shared = std::fs::read(self.dir.join("demo.astshare")).map_err(|e| e.to_string()).and_then(|b| astraeus_project::share::decode_share(&b));
+                let ok = shared.as_ref().is_ok_and(|(d, t)| d.spec == app.doc.spec && t.starts_with(b"\x89PNG") && d.layers.len() == app.doc.layers.len());
+                self.check("share file: project and thumbnail written and read back", ok, shared.err().unwrap_or_default());
+                let html = std::fs::read_to_string(self.dir.join("before-after.html")).unwrap_or_default();
+                self.check("before/after slider page holds both views", html.matches("data:image/png;base64,").count() == 2 && html.len() > 10_000, format!("{} bytes", html.len()));
+                // F81: the path painter drag is one undo step that reshapes the strip and paints it.
+                self.last_label(app, "Paint path");
+                self.changed(app, "path painter changes the terrain along the stroke");
+                let cobble = app.doc.material_paint.to_vec().iter().filter(|m| **m == Material::Cobblestone.index()).count();
+                self.check("path painter paints its material on the strip", cobble > 20, format!("{cobble} samples"));
+                let differs = app.compare.as_ref().is_some_and(|c| bits(c) != bits(&app.comp));
+                app.set_show_before(true);
+                let shown = app.show_before && app.dirty == Some(app.doc.spec.full_rect());
+                app.set_show_before(false);
+                self.check("before/after: the snapshot keeps the old heights and the view can switch to it", differs && shown && !app.show_before, "");
+                app.compare = None;
+                app.capture.background = crate::capture::Background::Default;
+                let cap = std::fs::File::open(self.dir.join("capture.png")).ok().and_then(|f| {
+                    let mut r = png::Decoder::new(std::io::BufReader::new(f)).read_info().ok()?;
+                    let mut buf = vec![0; r.output_buffer_size()?];
+                    let info = r.next_frame(&mut buf).ok()?;
+                    let px = &buf[..info.buffer_size()];
+                    let opaque = px.chunks(4).filter(|p| p[3] == 255).count();
+                    let clear = px.chunks(4).filter(|p| p[3] == 0).count();
+                    Some((info.width, info.height, opaque, clear))
+                });
+                let ok = cap.is_some_and(|(w, h, o, c)| w > 100 && h > 100 && o > 1000 && c > 1000);
+                self.check("screenshot: the 3D view is read back and saved as PNG (transparent background)", ok, format!("{cap:?}"));
                 let obj = self.dir.join("rock.obj");
                 let mut t = String::new();
                 let r = 20.0 * sc;
@@ -619,10 +690,11 @@ impl Script {
                             && d.lakes == app.doc.lakes
                             && d.waterfalls == app.doc.waterfalls
                             && d.ocean_coverage == app.doc.ocean_coverage
-                            && d.roblox_settings == app.doc.roblox_settings;
+                            && d.roblox_settings == app.doc.roblox_settings
+                            && d.markers == app.doc.markers;
                         let prov = d.imports == app.doc.imports && d.imports.len() == 2 && d.project_id == app.doc.project_id;
                         self.check("reopen preserves import provenance (2 records) and project ID", prov, format!("{} records", d.imports.len()));
-                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == 5 && same, format!("{saved:?}"));
+                        self.check("save + reopen preserves heights, layers, splines, masks, materials and meshes", saved.is_ok() && v == astraeus_project::project::VERSION && same, format!("{saved:?}, version {v}"));
                         app.replace_document(d, Some(p), v);
                         let again = bits(&app.comp) == bits(&c);
                         self.check("reopened project evaluates identically in the editor", again, "");
@@ -655,10 +727,10 @@ impl Script {
                 let t0 = std::time::Instant::now();
                 let plan = wfg::plan(&app.doc, "Self-test world", &app.comp, &mats);
                 let p = self.dir.join("demo.wfgworld");
-                let written = wfg::write(&p, &plan);
+                let written = wfg::write(&p, &plan, app.edition());
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let before = std::fs::read(&p).unwrap_or_default();
-                let refused = wfg::write(&self.dir, &plan).is_err();
+                let refused = wfg::write(&self.dir, &plan, app.edition()).is_err();
                 let intact = std::fs::read(&p).unwrap_or_default() == before;
                 self.check("failed package write leaves the previous package intact", refused && intact, "");
                 let rev0 = app.doc.export_revision;
@@ -706,8 +778,30 @@ impl Script {
                 let n = bad.len();
                 bad[n - 5] ^= 0x40;
                 self.check("corrupted package byte is rejected by checksum", wfg::read(&bad).is_err(), "");
-                self.run_verifier(&p);
+                self.run_verifier(&p, "the 1.2 package");
                 self.check("truncated package is rejected", wfg::read(&bytes[..n - 1]).is_err(), "");
+            }
+            "export link" => {
+                use astraeus_project::wfg;
+                let mats = app.resolved_materials();
+                let full = wfg::plan(&app.doc, "Self-test world", &app.comp, &mats);
+                let plan = wfg::link_plan(&app.doc, "Self-test world", &app.comp, &mats);
+                let p = self.dir.join(format!("demo.{}", wfg::LINK_EXTENSION));
+                let (rev0, state0) = (app.doc.export_revision, app.history.state_id());
+                let written = wfg::write_link(&p, &plan, app.edition());
+                let bytes = std::fs::read(&p).unwrap_or_default();
+                self.outputs.push(("demo.astlink", bytes.len() as u64));
+                let ok = match wfg::read(&bytes) {
+                    Ok(pkg) => {
+                        let ids: Vec<&str> = pkg.manifest.payloads.iter().map(|e| e.id.as_str()).collect();
+                        let same_h = wfg::heights(&pkg).is_some_and(|h| h.iter().zip(app.comp.heights()).all(|(a, b)| a.to_bits() == b.to_bits()) && h.len() == app.comp.heights().len());
+                        ids == ["terrain.height", "terrain.materials"] && pkg.manifest.components.is_empty() && same_h && wfg::materials(&pkg) == Some(&full.materials[..])
+                    }
+                    Err(_) => false,
+                };
+                let untouched = app.doc.export_revision == rev0 && app.history.state_id() == state0;
+                self.check("Link package: terrain payloads only, heights bit-exact, same paint as the package, document untouched", written.is_ok() && ok && untouched, format!("{} bytes, {:?}", bytes.len(), written.err()));
+                self.run_verifier(&p, "the Link package");
             }
             "revision 2 package" => self.revision_two(app),
             "export luau" => {
@@ -767,6 +861,9 @@ impl Script {
                 r.edge = 3.0;
                 r.edge_material = Some(Material::Ground);
             }
+            if let Some(p) = d.splines.iter_mut().find(|s| s.kind == SplineKind::Path) {
+                p.settings.bank_pct = 6.0; // F80 banking: written at path.trail v3
+            }
             d.ocean_coverage = OceanCoverage::Mask;
             let id = d.alloc_id();
             let mut lake = Lake::new(id, "Lake 1", [lx, lz], lake_surface);
@@ -789,6 +886,8 @@ impl Script {
         self.check("water preview: ocean mask, lake and river channels drawn where W > S", n > 0 && lake > 0, format!("{} triangles, lake {lake} samples, {} wet columns", n / 3, app.water_stats.wet_columns));
         let road_v = app.doc.splines.iter().find(|s| s.kind == SplineKind::Road).map(|s| s.component_version());
         self.check("road with a linear point and a shoulder is written at path.road v3", road_v == Some(("path.road", 3)), format!("{road_v:?}"));
+        let path_v = app.doc.splines.iter().find(|s| s.kind == SplineKind::Path).map(|s| s.component_version());
+        self.check("banked path is written at path.trail v3", path_v == Some(("path.trail", 3)), format!("{path_v:?}"));
     }
 
     /// Schema 1.2 package contents: every required component type, lake raster, materials_base, no invalid component.
@@ -815,7 +914,8 @@ impl Script {
     }
 
     /// Runs tools/verify_package.py (independent Python reader) on the package, without a console window.
-    fn run_verifier(&mut self, pkg: &std::path::Path) {
+    fn run_verifier(&mut self, pkg: &std::path::Path, what: &str) {
+        let name = format!("tools/verify_package.py accepts {what} (independent reader)");
         let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/verify_package.py");
         let mut cmd = std::process::Command::new("python");
         cmd.arg("-I").arg(&tool).arg(pkg).arg(self.dir.join("composite.f32"));
@@ -828,9 +928,9 @@ impl Script {
             Ok(o) => {
                 let out = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").chars().take(200).collect::<String>();
                 let err = String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("").to_string();
-                self.check("tools/verify_package.py accepts the 1.2 package (independent reader)", o.status.success(), if o.status.success() { out } else { format!("{out} {err}") });
+                self.check(&name, o.status.success(), if o.status.success() { out } else { format!("{out} {err}") });
             }
-            Err(e) => self.check("tools/verify_package.py accepts the 1.2 package (independent reader)", false, format!("python not runnable: {e}")),
+            Err(e) => self.check(&name, false, format!("python not runnable: {e}")),
         }
     }
 
@@ -865,7 +965,7 @@ impl Script {
         let mats = app.resolved_materials();
         let plan = wfg::plan(&app.doc, "Self-test world", &app.comp, &mats);
         let p2 = self.dir.join("demo-r2.wfgworld");
-        let written = wfg::write(&p2, &plan);
+        let written = wfg::write(&p2, &plan, astraeus_core::Edition::Pro);
         app.package_written(p2.clone(), written.as_ref().map(|n| *n).map_err(|e| e.to_string()), &plan);
         let r2 = std::fs::read(&p2).unwrap_or_default();
         self.outputs.push(("demo-r2.wfgworld", r2.len() as u64));
@@ -930,6 +1030,16 @@ impl Script {
                 let same = bits(&app.comp) == self.initial && !app.history.can_undo();
                 self.check("navigation never edits terrain", same, "orbit, pan and zoom over the terrain");
                 self.mark = Some(bits(&app.comp));
+            }
+            // Draws each guide tab for three frames, then closes the window.
+            "help window" => {
+                if self.frame == 0 {
+                    self.check("Help › User guide opens the Terrain Studio guide", app.dialogs.help == Some(1), format!("{:?}", app.dialogs.help));
+                }
+                app.dialogs.help = Some([1, 1, 1, 2, 2, 2, 0, 0, 0][self.frame as usize % 9]);
+                if advance {
+                    app.dialogs.help = None;
+                }
             }
             "procedural noise" => {
                 if app.preview.is_some() && !app.jobs.busy(Kind::Operation) {

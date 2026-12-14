@@ -1,4 +1,5 @@
-//! Project container version 5: the full editable [`Document`] (v3 added project ID,
+//! Project container version 6 (v6 adds the feature-programme data, so far gameplay markers; migration
+//! v5 → v6: no markers). Version 5 and earlier: the full editable [`Document`] (v3 added project ID,
 //! export revision and heightmap import provenance to the v2 manifest; v4 stores the
 //! unified spline model: kinds, uuid, falloff, profile, material, per-point width and handles;
 //! v5 adds schema 1.2 data: point mode/tangent/depth/height, shoulder/bank and edge material,
@@ -10,7 +11,7 @@
 //! Layout (integers little-endian):
 //! ```text
 //! 16 bytes  magic "ASTRAEUS-PROJECT"
-//! u32       container version (2 to 5)
+//! u32       container version (2 to 6)
 //! u32       manifest length N (≤ 16 MiB)
 //! N bytes   manifest, UTF-8 JSON
 //! u32       CRC-32 of the manifest
@@ -23,7 +24,7 @@
 //! to a document with one empty sculpt layer; version 2 reads with a new project ID;
 //! versions 2 and 3 hold the old `Road(..)` / `River(..)` splines, which `Spline`'s
 //! deserialiser migrates (the identity of a migrated spline is its numeric id, matching
-//! the `spline:<id>` it was exported under); saving always writes version 5.
+//! the `spline:<id>` it was exported under); saving always writes version 6.
 
 use std::path::Path;
 
@@ -35,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::{self, MAGIC, ProjectError, save_bytes_atomically};
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 const MAX_MANIFEST: usize = 16 << 20;
 const MAX_LAYERS: usize = 256;
 
@@ -115,6 +116,44 @@ struct Manifest {
     waterfalls: Vec<Waterfall>,
     #[serde(default)]
     roblox_settings: Option<RobloxSettings>,
+    /// Version 6.
+    #[serde(default)]
+    markers: Vec<astraeus_core::markers::Marker>,
+    /// Version 6: saved masks (F24).
+    #[serde(default)]
+    named_masks: Vec<NamedMaskEntry>,
+    /// Version 6: height gradient (F71).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    material_gradient: Vec<astraeus_core::material::GradientStop>,
+    /// Version 6: snow line and tree line (F72).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snow_line: Option<astraeus_core::material::SnowLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_line: Option<f32>,
+    /// Version 6: camera bookmarks (F117).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    camera_bookmarks: Vec<astraeus_core::document::CameraBookmark>,
+    /// Version 6: project notes and tags (F124).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    notes: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    /// Version 6: flythrough keys and duration (F119).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    flythrough: Vec<astraeus_core::document::CameraBookmark>,
+    #[serde(default = "default_fly_seconds")]
+    flythrough_seconds: f32,
+}
+
+fn default_fly_seconds() -> f32 {
+    10.0
+}
+
+#[derive(Serialize, Deserialize)]
+struct NamedMaskEntry {
+    id: u64,
+    name: String,
+    values: ChunkRef,
 }
 
 const FORMAT_NAME: &str = "astraeus-terrain-project";
@@ -179,6 +218,7 @@ pub fn encode_document(doc: &Document) -> Vec<u8> {
     // [wave2:B] begin
     let veg_masks = doc.veg_masks.iter().map(|(id, m)| (id.clone(), blob.put_u8(m))).collect();
     // [wave2:B] end
+    let named_masks = doc.named_masks.iter().map(|m| NamedMaskEntry { id: m.id, name: m.name.clone(), values: blob.put_f32(&m.values) }).collect();
     let manifest = Manifest {
         format: FORMAT_NAME.into(),
         format_version: VERSION,
@@ -217,6 +257,16 @@ pub fn encode_document(doc: &Document) -> Vec<u8> {
         lakes: doc.lakes.clone(),
         waterfalls: doc.waterfalls.clone(),
         roblox_settings: doc.roblox_settings.clone(),
+        markers: doc.markers.clone(),
+        named_masks,
+        material_gradient: doc.material_gradient.clone(),
+        snow_line: doc.snow_line,
+        tree_line: doc.tree_line,
+        camera_bookmarks: doc.camera_bookmarks.clone(),
+        flythrough: doc.flythrough.clone(),
+        notes: doc.notes.clone(),
+        tags: doc.tags.clone(),
+        flythrough_seconds: doc.flythrough_seconds,
     };
     let json = serde_json::to_vec_pretty(&manifest).expect("manifest serialises");
     let mut out = Vec::with_capacity(32 + json.len() + blob.0.len());
@@ -244,7 +294,7 @@ pub fn decode_document(bytes: &[u8]) -> Result<(Document, u32), ProjectError> {
             let h = format::decode_project(bytes)?;
             Ok((Document::from_base(&h), 1))
         }
-        2..=5 => decode_v2(bytes).map(|d| (d, version)),
+        2..=VERSION => decode_v2(bytes).map(|d| (d, version)),
         v => Err(ProjectError::UnsupportedVersion(v)),
     }
 }
@@ -323,6 +373,14 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
     }
     let protect = f32r(&m.protect, "protection mask", false)?;
     let selection = f32r(&m.selection, "selection", false)?;
+    if m.named_masks.len() > astraeus_core::document::MAX_NAMED_MASKS {
+        return Err(bad("too many saved masks"));
+    }
+    let mut named_masks = Vec::with_capacity(m.named_masks.len());
+    for e in &m.named_masks {
+        let values = f32r(&e.values, "saved mask", false)?;
+        named_masks.push(astraeus_core::document::NamedMask { id: e.id, name: e.name.chars().take(80).collect(), values });
+    }
     let material_paint = {
         let c = &m.material_paint;
         if c.kind != "u8" {
@@ -366,8 +424,16 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
     if furthest != blob.len() as u64 {
         return Err(bad("unexpected trailing or missing data"));
     }
-    let mut ids: Vec<u64> =
-        layers.iter().map(|l| l.id).chain(m.splines.iter().map(|s| s.id)).chain(m.meshes.iter().map(|o| o.id)).chain(m.lakes.iter().map(|l| l.id)).chain(m.waterfalls.iter().map(|w| w.id)).collect();
+    let mut ids: Vec<u64> = layers
+        .iter()
+        .map(|l| l.id)
+        .chain(m.splines.iter().map(|s| s.id))
+        .chain(m.meshes.iter().map(|o| o.id))
+        .chain(m.lakes.iter().map(|l| l.id))
+        .chain(m.waterfalls.iter().map(|w| w.id))
+        .chain(m.markers.iter().map(|k| k.id))
+        .chain(named_masks.iter().map(|n| n.id))
+        .collect();
     ids.sort();
     if ids.windows(2).any(|w| w[0] == w[1]) || ids.last().is_some_and(|&mx| mx >= m.next_id) {
         return Err(bad("object identifiers are inconsistent"));
@@ -401,8 +467,31 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
     for w in &m.waterfalls {
         w.validate().map_err(|e| bad(format!("waterfall '{}': {e}", w.name)))?;
     }
+    if m.markers.len() > astraeus_core::markers::MAX_MARKERS {
+        return Err(bad("too many markers"));
+    }
+    for k in &m.markers {
+        k.validate().map_err(|e| bad(format!("marker '{}': {e}", k.name)))?;
+    }
+    let mut kuuids: Vec<&str> = m.markers.iter().map(|k| k.uuid.as_str()).collect();
+    kuuids.sort();
+    if kuuids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(bad("marker identities are not unique"));
+    }
     if m.water_level.is_some_and(|w| !w.is_finite()) {
         return Err(bad("water level is not finite"));
+    }
+    if m.material_gradient.len() > astraeus_core::material::MAX_GRADIENT_STOPS {
+        return Err(bad("too many height gradient stops"));
+    }
+    let mut material_gradient = m.material_gradient;
+    astraeus_core::material::tidy_gradient(&mut material_gradient);
+    let mut roblox_settings = m.roblox_settings;
+    if let Some(r) = &mut roblox_settings {
+        if r.material_slots.len() > astraeus_core::material::MAX_MATERIAL_SLOTS {
+            return Err(bad("too many material slots"));
+        }
+        r.material_slots = std::mem::take(&mut r.material_slots).into_iter().map(|s| s.sanitized()).collect();
     }
     let active_layer = if layers.iter().any(|l| l.id == m.active_layer) { m.active_layer } else { layers.last().map_or(0, |l| l.id) };
     Ok(Document {
@@ -430,7 +519,17 @@ fn decode_v2(bytes: &[u8]) -> Result<Document, ProjectError> {
         ocean_coverage: m.ocean_coverage,
         lakes: m.lakes,
         waterfalls: m.waterfalls,
-        roblox_settings: m.roblox_settings,
+        roblox_settings,
+        markers: m.markers,
+        named_masks,
+        material_gradient,
+        snow_line: m.snow_line.and_then(astraeus_core::material::SnowLine::sanitized),
+        tree_line: m.tree_line.filter(|t| t.is_finite()),
+        camera_bookmarks: m.camera_bookmarks.into_iter().filter_map(astraeus_core::document::CameraBookmark::sanitized).take(astraeus_core::document::MAX_CAMERA_BOOKMARKS).collect(),
+        flythrough: m.flythrough.into_iter().filter_map(astraeus_core::document::CameraBookmark::sanitized).take(astraeus_core::document::MAX_CAMERA_BOOKMARKS).collect(),
+        flythrough_seconds: if m.flythrough_seconds.is_finite() { m.flythrough_seconds.clamp(1.0, 600.0) } else { 10.0 },
+        notes: m.notes.chars().take(astraeus_core::document::MAX_NOTES_CHARS).collect(),
+        tags: astraeus_core::document::clean_tags(m.tags),
     })
 }
 
@@ -477,6 +576,25 @@ mod tests {
     use astraeus_core::spline::{ControlPoint, SplineKind};
     use astraeus_core::{BrushSettings, DabOp, Rect, Stroke, StrokeKind};
 
+    #[test]
+    fn project_over_free_limits_opens_and_saves_unchanged() {
+        // 600 × 600 samples, 5 layers, 3 splines: over every Free limit. Loading and saving never consult the edition.
+        let mut d = Document::from_base(&asymmetric_fixture(TerrainSpec::from_footprint(2400.0, 2400.0, 4.0).unwrap()).unwrap());
+        for n in 0..4 {
+            let id = d.add_layer(&format!("L{n}"), LayerSource::Sculpt, None);
+            d.layer_mut(id).unwrap().delta.set(n, n, n as f32 + 0.5);
+        }
+        for n in 0..3 {
+            let id = d.alloc_id();
+            d.splines.push(Spline::new(id, SplineKind::River, format!("R{n}"), ControlPoint::new(n as f32 * 10.0, 0.0, 5.0)));
+        }
+        assert!(astraeus_core::Edition::Free.check_document(&d).is_err());
+        let bytes = encode_document(&d);
+        let (back, _) = decode_document(&bytes).unwrap();
+        assert_eq!((back.spec.columns, back.layers.len(), back.splines.len()), (600, 5, 3), "nothing dropped on open");
+        assert_eq!(encode_document(&back), bytes, "saving again writes the same bytes");
+    }
+
     fn rich_doc() -> Document {
         let mut d = Document::from_base(&asymmetric_fixture(TerrainSpec::from_footprint(256.0, 192.0, 4.0).unwrap()).unwrap());
         let mut c = d.composite();
@@ -510,7 +628,8 @@ mod tests {
         d.lakes.push(astraeus_core::water::Lake::new(lid, "Lake", [0.0, 0.0], 30.0));
         let wid = d.alloc_id();
         d.waterfalls.push(astraeus_core::water::Waterfall { id: wid, uuid: "wf-1".into(), name: "Falls".into(), position: [1.0, 2.0, 3.0], top: 9.0, bottom: 2.0, width: 4.0, spline: None, metadata: Default::default() });
-        d.roblox_settings = Some(astraeus_core::water::RobloxSettings::default());
+        let slot = astraeus_core::material::MaterialSlot { normal_map: Some(42), ..astraeus_core::material::MaterialSlot::new("Moss", Material::Grass, [0.2, 0.5, 0.1]) };
+        d.roblox_settings = Some(astraeus_core::water::RobloxSettings { material_slots: vec![slot], ..Default::default() });
         d.ocean_coverage = astraeus_core::water::OceanCoverage::Footprint;
         let r = &mut d.splines[0];
         r.points[0].mode = astraeus_core::spline::PointMode::Corner;
@@ -519,6 +638,14 @@ mod tests {
         r.edge = 3.0;
         r.edge_material = Some(Material::Ground);
         d.water_level = Some(12.5);
+        d.snow_line = Some(astraeus_core::material::SnowLine::new(90.0));
+        d.tree_line = Some(70.0);
+        d.camera_bookmarks.push(astraeus_core::document::CameraBookmark { name: "Harbour".into(), target: [10.0, 20.0, -30.0], yaw: 0.5, pitch: 0.4, distance: 250.0, ortho: false });
+        d.flythrough = d.camera_bookmarks.clone();
+        d.flythrough_seconds = 24.0;
+        d.notes = "Spawn on the east beach.\nRoads still rough.".into();
+        d.tags = vec!["island".into(), "WIP".into()];
+        d.material_gradient = vec![astraeus_core::material::GradientStop { height: 0.0, material: Material::Sand }, astraeus_core::material::GradientStop { height: 30.0, material: Material::Rock }];
         d.imports.push(astraeus_core::document::ImportRecord {
             id: 99,
             source_path: "C:/maps/dem.tif".into(),
@@ -528,11 +655,43 @@ mod tests {
             format: "TIFF".into(),
             sample_type: "float 32-bit".into(),
             source_size: [64, 48],
+            licence: "SRTM 1 Arc-Second, public domain (USGS)".into(),
             target: "layer 3".into(),
             settings_json: "{}".into(),
             summary: "test".into(),
         });
+        let kid = d.alloc_id();
+        d.markers.push(astraeus_core::markers::Marker::new(kid, astraeus_core::markers::MarkerKind::Spawn, "Spawn 1", [4.0, 12.0, -8.0]));
         d
+    }
+
+    #[test]
+    fn version_5_projects_migrate_to_6_without_markers() {
+        let d = rich_doc();
+        let good = encode_document(&d);
+        let mlen = u32::from_le_bytes(good[20..24].try_into().unwrap()) as usize;
+        let mut m: serde_json::Value = serde_json::from_slice(&good[24..24 + mlen]).unwrap();
+        m["format_version"] = 5.into();
+        m.as_object_mut().unwrap().remove("markers");
+        m.as_object_mut().unwrap().remove("named_masks");
+        let json = serde_json::to_vec_pretty(&m).unwrap();
+        let mut v5 = good[..16].to_vec();
+        v5.extend_from_slice(&5u32.to_le_bytes());
+        v5.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        v5.extend_from_slice(&json);
+        v5.extend_from_slice(&crc32fast::hash(&json).to_le_bytes());
+        v5.extend_from_slice(&good[24 + mlen + 4..]);
+        let (e, v) = decode_document(&v5).ok().unwrap();
+        assert_eq!((v, e.markers.len()), (5, 0));
+        assert_eq!(bits(&e), bits(&d), "geometry unchanged");
+        let (f, v) = decode_document(&encode_document(&e)).ok().unwrap();
+        assert_eq!((v, f.markers.len()), (6, 0));
+        // A duplicate marker identity is refused, not silently merged.
+        let mut dup = rich_doc();
+        let mut k = dup.markers[0].clone();
+        k.id = dup.alloc_id();
+        dup.markers.push(k);
+        assert!(decode_document(&encode_document(&dup)).is_err());
     }
 
     fn bits(d: &Document) -> Vec<u32> {
@@ -541,9 +700,17 @@ mod tests {
 
     #[test]
     fn v2_round_trip_preserves_everything() {
-        let d = rich_doc();
+        let mut d = rich_doc();
+        d.save_selection_as("North field").unwrap(); // format 6 only: the older-version helpers start without it
         let (e, v) = decode_document(&encode_document(&d)).ok().unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, VERSION);
+        assert_eq!(d.markers, e.markers);
+        assert_eq!(d.material_gradient, e.material_gradient);
+        assert_eq!((d.snow_line, d.tree_line), (e.snow_line, e.tree_line));
+        assert_eq!(d.camera_bookmarks, e.camera_bookmarks);
+        assert_eq!((&d.flythrough, d.flythrough_seconds), (&e.flythrough, e.flythrough_seconds));
+        assert_eq!((&d.notes, &d.tags), (&e.notes, &e.tags));
+        assert_eq!(d.named_masks.iter().map(|m| (m.id, m.name.clone(), m.values.to_vec())).collect::<Vec<_>>(), e.named_masks.iter().map(|m| (m.id, m.name.clone(), m.values.to_vec())).collect::<Vec<_>>());
         assert_eq!((d.project_id.clone(), d.imports.clone()), (e.project_id.clone(), e.imports.clone()));
         assert_eq!(bits(&d), bits(&e));
         assert_eq!(d.base.to_vec(), e.base.to_vec());
@@ -569,7 +736,7 @@ mod tests {
         let mlen = u32::from_le_bytes(good[20..24].try_into().unwrap()) as usize;
         let mut m: serde_json::Value = serde_json::from_slice(&good[24..24 + mlen]).unwrap();
         m["format_version"] = 4.into();
-        for k in ["ocean_coverage", "lakes", "waterfalls", "roblox_settings"] {
+        for k in ["ocean_coverage", "lakes", "waterfalls", "roblox_settings", "markers"] {
             m.as_object_mut().unwrap().remove(k);
         }
         for o in m["meshes"].as_array_mut().unwrap() {
@@ -619,7 +786,7 @@ mod tests {
         assert_eq!((e.meshes[0].layer.as_str(), e.meshes[0].roblox_asset_id.as_deref()), ("default", None));
         assert_eq!(e.ocean_coverage, astraeus_core::water::OceanCoverage::Mask);
         let (f, v) = decode_document(&encode_document(&e)).ok().unwrap();
-        assert_eq!((v, &f.meshes, &f.splines), (5, &e.meshes, &e.splines));
+        assert_eq!((v, &f.meshes, &f.splines), (VERSION, &e.meshes, &e.splines));
     }
 
     /// Rewrites a freshly encoded project as the previous (version 3) writer produced it:
@@ -659,7 +826,7 @@ mod tests {
         assert_eq!(road.points.len(), 2);
         // Saving migrates to the current version, and the result is stable.
         let (f, v) = decode_document(&encode_document(&e)).ok().unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, VERSION);
         assert_eq!(f.splines, e.splines);
         assert_eq!(bits(&f), bits(&e));
     }
@@ -688,7 +855,7 @@ mod tests {
             cases.push((name, b));
         }
         let mut v3 = good.clone();
-        v3[16] = 6;
+        v3[16] = VERSION as u8 + 1;
         cases.push(("future version", v3));
         for (name, b) in cases {
             assert!(decode_document(&b).is_err(), "{name} accepted");

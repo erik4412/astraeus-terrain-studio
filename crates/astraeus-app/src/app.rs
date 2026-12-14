@@ -11,6 +11,8 @@ use astraeus_core::ops::{OpInput, OperationSpec, Scope};
 use astraeus_core::stamp::Stamp;
 use astraeus_core::{BrushSettings, Document, Heightfield, History, Rect, TerrainSpec, Tool};
 use astraeus_project::obj::MeshData;
+
+use crate::viewport::PathPaint;
 use astraeus_project::{ExportSettings, load_document, save_document};
 use astraeus_render::{ColorMode, HeightBounds, ViewOptions, ViewportRenderer};
 use eframe::egui;
@@ -23,21 +25,27 @@ use crate::script::Script;
 use crate::settings::Settings;
 use crate::stats::Stats;
 use crate::theme;
-use crate::tools::ToolId;
+use crate::tools::{ToolId, Workspace};
 use crate::viewport::ActiveOp;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     New,
     Open,
+    /// F140: share the project as one `.astshare` file with a thumbnail; open one back.
+    ShareProject,
+    OpenShared,
     OpenPath(PathBuf),
     Save,
     SaveAs,
     Export,
+    /// The Export dialog on its Link package tab (Astraeus Link plugin).
+    ExportLink,
     ImportMesh,
     LoadStamp,
     Settings,
     Shortcuts,
+    Help,
     Palette,
     Quit,
     Undo,
@@ -82,6 +90,8 @@ pub enum Command {
     RotateStamp(f32),
     SampleMaterial,
     ApplyRamp,
+    /// Switch the workflow tab (Shape, Paint, Roads & Rivers, ...).
+    Workspace(Workspace),
 }
 
 pub struct CommandInfo {
@@ -90,7 +100,56 @@ pub struct CommandInfo {
     pub shortcut: Option<egui::KeyboardShortcut>,
 }
 
+/// Custom shortcuts (F115): command label → "Ctrl+Shift+K" (empty = no shortcut). Set from the preferences.
+static SHORTCUT_OVERRIDES: std::sync::RwLock<std::collections::BTreeMap<String, String>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+pub fn set_shortcut_overrides(m: &std::collections::BTreeMap<String, String>) {
+    if let Ok(mut o) = SHORTCUT_OVERRIDES.write() {
+        o.clone_from(m);
+    }
+}
+
+/// "Ctrl+Shift+K" → shortcut (Ctrl means Command, as everywhere in this app). None for unknown keys or no key.
+pub fn parse_shortcut(s: &str) -> Option<egui::KeyboardShortcut> {
+    let mut m = egui::Modifiers::NONE;
+    let mut key = None;
+    for part in s.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "cmd" | "command" => m |= egui::Modifiers::COMMAND,
+            "shift" => m |= egui::Modifiers::SHIFT,
+            "alt" => m |= egui::Modifiers::ALT,
+            _ => key = Some(egui::Key::from_name(part)?),
+        }
+    }
+    key.map(|k| egui::KeyboardShortcut::new(m, k))
+}
+
+/// Shortcut → "Ctrl+Shift+K" (inverse of [`parse_shortcut`]).
+pub fn shortcut_text(s: &egui::KeyboardShortcut) -> String {
+    let m = s.modifiers;
+    let mut out = String::new();
+    for (on, name) in [(m.command || m.ctrl, "Ctrl+"), (m.shift, "Shift+"), (m.alt, "Alt+")] {
+        if on {
+            out.push_str(name);
+        }
+    }
+    out + s.logical_key.name()
+}
+
 pub fn commands() -> Vec<CommandInfo> {
+    let mut v = default_commands();
+    if let Ok(o) = SHORTCUT_OVERRIDES.read() {
+        for c in &mut v {
+            if let Some(s) = o.get(c.label) {
+                c.shortcut = parse_shortcut(s);
+            }
+        }
+    }
+    v
+}
+
+/// The built-in command table with its default shortcuts.
+pub fn default_commands() -> Vec<CommandInfo> {
     use egui::{Key, KeyboardShortcut as K, Modifiers as M};
     let c = M::COMMAND;
     let cs = M::COMMAND | M::SHIFT;
@@ -98,15 +157,18 @@ pub fn commands() -> Vec<CommandInfo> {
     let a = M::ALT;
     let i = |cmd, label, shortcut| CommandInfo { cmd, label, shortcut };
     let mut v = vec![
-        i(Command::Palette, "Command palette", Some(K::new(c, Key::K))),
+        i(Command::Palette, "Command palette", Some(K::new(c, Key::P))),
         i(Command::New, "New terrain…", Some(K::new(c, Key::N))),
         i(Command::Open, "Open project…", Some(K::new(c, Key::O))),
         i(Command::SaveAs, "Save as…", Some(K::new(cs, Key::S))),
         i(Command::Save, "Save", Some(K::new(c, Key::S))),
         i(Command::Export, "Export for Roblox…", Some(K::new(c, Key::E))),
+        i(Command::ExportLink, "Export Link package…", None),
         i(Command::ImportMesh, "Import mesh (OBJ)…", Some(K::new(c, Key::I))),
         i(Command::LoadStamp, "Load stamp image (PNG)…", None),
         i(Command::Settings, "Settings…", Some(K::new(c, Key::Comma))),
+        // Before F1: egui's shortcut match ignores an extra Shift, so plain F1 would also catch Shift+F1.
+        i(Command::Help, "Help: user guide", Some(K::new(M::SHIFT, Key::F1))),
         i(Command::Shortcuts, "Keyboard shortcuts", Some(K::new(n, Key::F1))),
         i(Command::Redo, "Redo", Some(K::new(cs, Key::Z))),
         i(Command::Redo, "Redo", Some(K::new(c, Key::Y))),
@@ -126,6 +188,8 @@ pub fn commands() -> Vec<CommandInfo> {
         i(Command::ColorMode(ColorMode::Elevation), "Shading: elevation", Some(K::new(a, Key::Num2))),
         i(Command::ColorMode(ColorMode::Slope), "Shading: slope", Some(K::new(a, Key::Num3))),
         i(Command::ColorMode(ColorMode::Material), "Shading: material", Some(K::new(a, Key::Num4))),
+        i(Command::ColorMode(ColorMode::Curvature), "Shading: curvature", Some(K::new(a, Key::Num5))),
+        i(Command::ColorMode(ColorMode::Gameplay), "Shading: gameplay slope map", Some(K::new(a, Key::Num6))),
         i(Command::AddLayer, "Layer: add", Some(K::new(cs, Key::N))),
         i(Command::DuplicateLayer, "Layer: duplicate", Some(K::new(cs, Key::D))),
         i(Command::DeleteLayer, "Layer: delete", None),
@@ -143,6 +207,8 @@ pub fn commands() -> Vec<CommandInfo> {
         i(Command::Thermal, "Thermal erosion…", None),
         i(Command::Hydraulic, "Hydraulic erosion…", None),
         i(Command::NewFromHeightmap, "New project from heightmap…", Some(K::new(cs, Key::O))),
+        i(Command::ShareProject, "Share project…", None),
+        i(Command::OpenShared, "Open shared project…", None),
         i(Command::ImportHeightmapLayer, "Import heightmap as layer…", Some(K::new(cs, Key::L))),
         i(Command::ReplaceBaseFromHeightmap, "Replace base terrain from heightmap…", None),
         i(Command::DeleteSelected, "Delete selected point / spline / object", Some(K::new(n, Key::Delete))),
@@ -159,6 +225,18 @@ pub fn commands() -> Vec<CommandInfo> {
     for t in crate::tools::ALL {
         v.push(i(Command::Tool(t), t.label(), Some(K::new(n, t.key()))));
     }
+    for w in Workspace::ALL {
+        let label = match w {
+            Workspace::Shape => "Tab: Shape",
+            Workspace::Paint => "Tab: Paint",
+            Workspace::Roads => "Tab: Roads & Rivers",
+            Workspace::Water => "Tab: Water",
+            Workspace::Plants => "Tab: Plants",
+            Workspace::Objects => "Tab: Objects",
+            Workspace::Export => "Tab: Export",
+        };
+        v.push(i(Command::Workspace(w), label, None));
+    }
     v
 }
 
@@ -166,6 +244,12 @@ pub struct MeshAsset {
     pub data: Option<MeshData>,
     pub error: Option<String>,
 }
+
+/// Auto-fix preview (F95): document before, fixed spots (world), history (position, length) at the start.
+/// Flythrough playback (F119): start time and, when recording, (frame folder, next frame, frame count).
+pub type FlyPlayback = (Instant, Option<(PathBuf, u32, u32)>);
+
+pub type AutofixPreview = (Box<Document>, Vec<glam::Vec3>, (usize, usize));
 
 pub struct ProcPreview {
     pub layer: u64,
@@ -194,21 +278,74 @@ pub struct EditorApp {
     pub camera: astraeus_render::Camera,
     pub view: ViewOptions,
     pub roblox_preview: bool,
+    /// Share file (F140) to write on the next rendered frame (its thumbnail is that frame).
+    pub share_export: Option<PathBuf>,
+    /// Reference image overlay (F125): its file name, when one is shown.
+    pub reference: Option<String>,
+    /// Before/after slider export (F120): HTML file to write on the next rendered frame.
+    pub ba_export: Option<PathBuf>,
+    /// Flythrough playback (F119): start time, and when recording the frame folder, next frame and frame count.
+    pub fly: Option<FlyPlayback>,
+    /// Screenshot and timelapse recorder (F114).
+    pub capture: crate::capture::Capture,
+    /// Before/after compare (F112): heights captured by "Take before snapshot", and whether the view shows them.
+    pub compare: Option<Heightfield>,
+    pub show_before: bool,
     pub tool: ToolId,
+    /// The workflow tab shown in the top bar; follows the active tool.
+    pub workspace: Workspace,
+    /// Welcome card over an untouched, unsaved start terrain.
+    pub welcome: bool,
     pub brush: BrushSettings,
     pub paint_material: Material,
     pub mask_to_layer: bool,
     pub mask_opacity: f32,
     pub selection_feather: f32,
     pub stamps: Vec<Stamp>,
+    pub stamp_blend: astraeus_core::stamp::StampBlend,
     pub stamp_index: usize,
     pub stamp_rotation: f32,
     pub stamp_intensity: f32,
     pub ramp: crate::viewport::RampState,
+    pub route: crate::viewport::RouteCheck,
+    /// Auto-fix preview (F95): the document before the previewed fix, the fixed spots (world) and the history
+    /// position and length when it started (Discard restores only if nothing was committed since).
+    pub autofix: Option<AutofixPreview>,
+    /// Elevation profile end points (F92).
+    pub profile_line: [Option<glam::Vec3>; 2],
+    /// Line of sight tool (F91).
+    pub sight: crate::viewport::SightCheck,
+    /// Path painter settings (F81).
+    pub path_paint: PathPaint,
+    /// Shape select (F20): shape, default combine (Shift / Ctrl / both override it), polygon being clicked.
+    pub select_shape: astraeus_core::document::SelectShape,
+    pub select_combine: astraeus_core::MaskCombine,
+    pub polygon_select: Option<(Vec<[f32; 2]>, astraeus_core::MaskCombine)>,
+    pub magic: astraeus_core::document::MagicSettings,
+    pub sel_transform: astraeus_core::transform::SelectionTransform,
+    /// Brush symmetry (F10) for every stroke tool.
+    pub symmetry: astraeus_core::stroke::Symmetry,
+    pub crater: astraeus_core::ops::CraterParams,
+    /// Building pad settings (F82).
+    pub pad: astraeus_core::ops::PadParams,
+    /// Cut & fill (F36): reference composite (session only) and overlay toggle.
+    pub cut_fill_ref: Option<Vec<f32>>,
+    pub cut_fill_show: bool,
+    pub warp: astraeus_core::transform::Warp,
+    /// Water tab: clicks fill basins with lakes (F44).
+    pub lake_click: bool,
+    /// Tide preview offset in studs (F45, display only).
+    pub tide: f32,
+    pub coast: astraeus_core::coast::CoastParams,
+    /// Biome painted by the Biome tool (F61).
+    pub biome: astraeus_core::biomes::Biome,
     pub selected_spline: Option<u64>,
     pub selected_point: Option<usize>,
     pub spline_follow_terrain: bool,
     pub selected_mesh: Option<u64>,
+    /// Markers tool (F5): kind placed by the next click, and the selected marker.
+    pub marker_kind: astraeus_core::markers::MarkerKind,
+    pub selected_marker: Option<u64>,
     pub mesh_snap: bool,
     pub mesh_assets: HashMap<String, MeshAsset>,
     pub op: ActiveOp,
@@ -225,6 +362,9 @@ pub struct EditorApp {
     pub settings: Settings,
     pub stats: Stats,
     pub script: Option<Script>,
+    pub snapshot: Option<crate::snapshot::Snapshot>,
+    /// Product shots: draw only the 3D view (no panels, HUD, gizmo or handles).
+    pub clean_view: bool,
     pub pending: Vec<Command>,
     pub live_edit: Option<String>,
     pub status: Option<(String, bool, f64)>,
@@ -239,6 +379,8 @@ pub struct EditorApp {
     pub veg: crate::vegetation_ui::VegState,
     // [wave2:B] end
     pub pressure: f32,
+    /// Pro in the Pro build (`--features pro`) and the scripted self-test; otherwise Free, with Pro features shown as Pro only.
+    pub edition: astraeus_core::Edition,
 }
 
 pub fn default_terrain() -> Heightfield {
@@ -247,11 +389,15 @@ pub fn default_terrain() -> Heightfield {
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, script: Option<Script>, open: Option<PathBuf>) -> Self {
-        theme::apply(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "astraeus-settings")).unwrap_or_default();
         let settings = settings.sanitized();
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx, settings.light_theme);
+        set_shortcut_overrides(&settings.shortcuts);
         cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let rs = cc.wgpu_render_state.clone().expect("eframe was started with the wgpu renderer");
+        // The scripted self-test exercises Pro features and quits when done.
+        let edition = if script.is_some() || cfg!(feature = "pro") { astraeus_core::Edition::Pro } else { astraeus_core::Edition::Free };
         let doc = Document::from_base(&default_terrain());
         let comp = doc.composite();
         let renderer = ViewportRenderer::new(&rs.device, &rs.queue, &comp);
@@ -285,23 +431,61 @@ impl EditorApp {
                 show_selection: true,
                 show_layer_mask: false,
                 water: true,
+                material_softness: 0.7,
+                walk_deg: 35.0,
+                hard_deg: 55.0,
+                sun_azimuth: astraeus_render::DEFAULT_SUN.0,
+                sun_elevation: astraeus_render::DEFAULT_SUN.1,
+                reference_opacity: 0.0,
             },
             roblox_preview: false,
+            compare: None,
+            show_before: false,
+            capture: Default::default(),
+            fly: None,
+            ba_export: None,
+            reference: None,
+            share_export: None,
             tool: ToolId::Sculpt(Tool::RaiseLower),
+            workspace: Workspace::Shape,
+            welcome: open.is_none() && script.is_none(),
             brush: BrushSettings::default(),
             paint_material: Material::Rock,
             mask_to_layer: false,
             mask_opacity: 1.0,
             selection_feather: 16.0,
-            stamps: Stamp::builtins(),
+            stamps: load_stamps(),
+            stamp_blend: Default::default(),
             stamp_index: 0,
             stamp_rotation: 0.0,
             stamp_intensity: 40.0,
             ramp: Default::default(),
+            route: Default::default(),
+            path_paint: PathPaint::default(),
+            sight: Default::default(),
+            profile_line: [None, None],
+            autofix: None,
+            select_shape: astraeus_core::document::SelectShape::Rectangle,
+            select_combine: astraeus_core::MaskCombine::Replace,
+            polygon_select: None,
+            magic: Default::default(),
+            sel_transform: Default::default(),
+            symmetry: Default::default(),
+            crater: Default::default(),
+            pad: Default::default(),
+            cut_fill_ref: None,
+            cut_fill_show: true,
+            warp: Default::default(),
+            lake_click: false,
+            tide: 0.0,
+            coast: Default::default(),
+            biome: astraeus_core::biomes::Biome::Meadow,
             selected_spline: None,
             selected_point: None,
             spline_follow_terrain: false,
             selected_mesh: None,
+            marker_kind: astraeus_core::markers::MarkerKind::Spawn,
+            selected_marker: None,
             mesh_snap: true,
             mesh_assets: HashMap::new(),
             op: ActiveOp::None,
@@ -318,6 +502,8 @@ impl EditorApp {
             settings,
             stats,
             script,
+            snapshot: None,
+            clean_view: false,
             pending: vec![],
             live_edit: None,
             status: None,
@@ -332,13 +518,17 @@ impl EditorApp {
             veg: Default::default(),
             // [wave2:B] end
             pressure: 1.0,
+            edition,
         };
         app.refresh_all();
         app.saved_state = app.history.state_id();
         app.autosaved_state = app.saved_state;
         if let Some(path) = open {
             match load_document(&path) {
-                Ok((d, v)) => app.replace_document(d, Some(path), v),
+                Ok((d, v)) => {
+                    app.replace_document(d, Some(path), v);
+                    app.explain_limits_after_open();
+                }
                 Err(e) => app.dialogs.error = Some((format!("Could not open {}", path.display()), e.to_string())),
             }
         } else if app.script.is_none() {
@@ -404,7 +594,9 @@ impl EditorApp {
                 let (i, j) = (r.x0 as usize + k % w, r.y0 as usize + k / w);
                 self.mats[j * cols + i] = *v;
             }
-            if self.roblox_preview {
+            if let Some(before) = self.compare.as_ref().filter(|c| self.show_before && *c.spec() == self.doc.spec) {
+                self.renderer.upload_heights(&self.rs.queue, before, r);
+            } else if self.roblox_preview {
                 let pv = self.roblox_preview_heights(r);
                 let mut tmp = Heightfield::flat(self.doc.spec, 0.0).expect("valid");
                 tmp.write_rect(r, &pv);
@@ -430,6 +622,24 @@ impl EditorApp {
     }
 
     /// Approximation of Roblox's result: 4-stud horizontal resampling and 16-bit quantization over the data range.
+    /// Before/after compare (F112): captures the current heights as the "before" view.
+    pub fn take_compare_snapshot(&mut self) {
+        self.compare = Some(self.comp.clone());
+        self.show_before = false;
+        self.notify("Before snapshot taken. Toggle Before in the view toolbar to compare with your edits.", false);
+    }
+
+    /// Shows the snapshot (true) or the current terrain; re-uploads every height.
+    pub fn set_show_before(&mut self, on: bool) {
+        let ok = self.compare.as_ref().is_some_and(|c| *c.spec() == self.doc.spec);
+        if on && !ok {
+            self.compare = None;
+            self.notify("The terrain size changed since the snapshot; take a new one.", true);
+        }
+        self.show_before = on && ok;
+        self.dirty = Some(self.doc.spec.full_rect());
+    }
+
     pub fn roblox_preview_heights(&self, r: Rect) -> Vec<f32> {
         let s = self.doc.spec;
         let (lo, hi) = (self.bounds.lo, self.bounds.hi.max(self.bounds.lo + 1.0));
@@ -510,6 +720,9 @@ impl EditorApp {
         if self.selected_mesh.is_some_and(|id| !self.doc.meshes.iter().any(|m| m.id == id)) {
             self.selected_mesh = None;
         }
+        if self.selected_marker.is_some_and(|id| !self.doc.markers.iter().any(|m| m.id == id)) {
+            self.selected_marker = None;
+        }
         self.load_mesh_assets();
     }
 
@@ -518,6 +731,16 @@ impl EditorApp {
             return;
         }
         if let Some(d) = self.history.undo().cloned() {
+            self.set_document_from_history(d);
+        }
+    }
+
+    /// History window click (F16): jump to entry `k`, like several undos or redos.
+    pub fn jump_history(&mut self, k: usize) {
+        if !self.op.is_none() || self.preview.is_some() {
+            return;
+        }
+        if let Some(d) = self.history.jump_to(k).cloned() {
             self.set_document_from_history(d);
         }
     }
@@ -534,6 +757,8 @@ impl EditorApp {
     pub fn replace_document(&mut self, doc: Document, path: Option<PathBuf>, version: u32) {
         self.cancel_op();
         self.discard_preview();
+        (self.compare, self.show_before, self.autofix) = (None, false, None);
+        (self.reference, self.view.reference_opacity) = (None, 0.0);
         self.doc = doc;
         self.history = History::new(self.doc.clone(), self.settings.undo_budget_mb as usize * (1 << 20));
         self.saved_state = self.history.state_id();
@@ -589,11 +814,11 @@ impl EditorApp {
                     self.bounds = HeightBounds::of(&self.comp);
                 }
             }
-            ActiveOp::DragPoint { before, .. } | ActiveOp::DragMesh { before, .. } => {
+            ActiveOp::DragPoint { before, .. } | ActiveOp::DragMesh { before, .. } | ActiveOp::Grab { before, .. } => {
                 let cur = std::mem::replace(&mut self.doc, *before);
                 self.after_change(&cur);
             }
-            ActiveOp::RectSelect { .. } | ActiveOp::None => {}
+            ActiveOp::RectSelect { .. } | ActiveOp::Lasso { .. } | ActiveOp::PathPaint { .. } | ActiveOp::None => {}
         }
     }
 
@@ -617,6 +842,9 @@ impl EditorApp {
             self.notify(e, true);
             return;
         }
+        if !self.dialogs.allow(self.operation_allowed(&spec, purpose)) {
+            return;
+        }
         self.jobs.cancel_kind(Kind::Operation);
         let scope = match &spec {
             OperationSpec::Noise { scope, .. } | OperationSpec::Thermal { scope, .. } | OperationSpec::Hydraulic { scope, .. } => *scope,
@@ -634,10 +862,12 @@ impl EditorApp {
         let input = OpInput::capture(&base_doc, &comp, scope);
         let label = spec.layer_name();
         let ctx = self.ctx.clone();
+        let edition = self.edition();
         self.jobs.spawn(&ctx, Kind::Operation, label, true, move |h| {
-            let result = astraeus_core::ops::run(&spec, &input, &h.progress, &h.cancel).map_err(|e| match e {
+            let result = astraeus_core::ops::run(edition, &spec, &input, &h.progress, &h.cancel).map_err(|e| match e {
                 astraeus_core::ops::OpError::Cancelled => "cancelled".to_string(),
                 astraeus_core::ops::OpError::Invalid(m) => m,
+                astraeus_core::ops::OpError::Locked(l) => l.to_string(),
             });
             Outcome::Operation { purpose, spec, result }
         });
@@ -656,7 +886,13 @@ impl EditorApp {
                     Some(p) if self.doc.layer(p.layer).is_some() => p.layer,
                     _ => {
                         let active = self.doc.active_layer;
-                        self.doc.add_layer("Preview", spec.source(), Some(active))
+                        match self.doc.add_user_layer(self.edition, "Preview", spec.source(), Some(active)) {
+                            Ok(id) => id,
+                            Err(l) => {
+                                self.dialogs.allow(Err(l));
+                                return;
+                            }
+                        }
                     }
                 };
                 if let Some(l) = self.doc.layer_mut(id) {
@@ -751,11 +987,34 @@ impl EditorApp {
             layers: self.doc.layers.len(),
             splines: self.doc.splines.len(),
             meshes: self.doc.meshes.len(),
+            edition: self.edition(),
+        }
+    }
+
+    pub fn edition(&self) -> astraeus_core::Edition {
+        self.edition
+    }
+
+    /// Whether `spec` may run now: the edition includes it, and a new preview would not exceed the layer limit.
+    pub fn operation_allowed(&self, spec: &OperationSpec, purpose: OpPurpose) -> Result<(), astraeus_core::Locked> {
+        let ed = self.edition();
+        ed.check_operation(spec)?;
+        let adds_layer = purpose == OpPurpose::Preview && self.preview.as_ref().is_none_or(|p| self.doc.layer(p.layer).is_none());
+        if adds_layer { ed.check_layers(self.doc.layers.len() + 1) } else { Ok(()) }
+    }
+
+    /// After opening a project in Free that is over a Free limit: say so once. Nothing in the project is changed.
+    pub fn explain_limits_after_open(&mut self) {
+        if let Err(l) = self.edition().check_document(&self.doc) {
+            self.notify(
+                format!("This project uses {}, a Pro only feature. You can edit and save it as it is; exporting it and adding to the size, layers or splines is Pro only. Nothing in it has been changed.", l.0.name()),
+                false,
+            );
         }
     }
 
     pub fn spawn_export(&mut self, settings: ExportSettings) {
-        if self.jobs.busy(Kind::File) {
+        if self.jobs.busy(Kind::File) || !self.dialogs.allow(self.edition().check_document(&self.doc)) {
             return;
         }
         let comp = self.comp.clone();
@@ -776,9 +1035,10 @@ impl EditorApp {
     }
 
     pub fn spawn_package_export(&mut self, plan: std::sync::Arc<astraeus_project::wfg::PackagePlan>) {
-        if self.jobs.busy(Kind::File) {
+        if self.jobs.busy(Kind::File) || !self.dialogs.allow(self.edition().check_worldforger_export()) {
             return;
         }
+        let edition = self.edition();
         let ctx = self.ctx.clone();
         self.jobs.spawn(&ctx, Kind::File, "Writing Worldforger package", false, move |_| {
             let Some(mut path) = rfd::FileDialog::new().add_filter("Worldforger world package", &["wfgworld"]).set_file_name("world.wfgworld").save_file() else {
@@ -787,7 +1047,7 @@ impl EditorApp {
             if path.extension().is_none() {
                 path.set_extension("wfgworld");
             }
-            let result = astraeus_project::wfg::write(&path, &plan).map_err(|e| e.to_string());
+            let result = astraeus_project::wfg::write(&path, &plan, edition).map_err(|e| e.to_string());
             Outcome::PackageWritten { path, result, plan }
         });
     }
@@ -805,8 +1065,513 @@ impl EditorApp {
         }
     }
 
-    pub fn spawn_luau_export(&mut self, l: std::sync::Arc<astraeus_project::luau::LuauExport>) {
+    pub fn spawn_link_export(&mut self, plan: std::sync::Arc<astraeus_project::wfg::PackagePlan>) {
+        if self.jobs.busy(Kind::File) || !self.dialogs.allow(self.edition().check_document(&self.doc)) {
+            return;
+        }
+        let edition = self.edition();
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Writing Link package", false, move |_| {
+            use astraeus_project::wfg::LINK_EXTENSION;
+            let Some(mut path) = rfd::FileDialog::new().add_filter("Astraeus Link package", &[LINK_EXTENSION]).set_file_name(format!("terrain.{LINK_EXTENSION}")).save_file() else {
+                return Outcome::Cancelled;
+            };
+            if path.extension().is_none() {
+                path.set_extension(LINK_EXTENSION);
+            }
+            let result = astraeus_project::wfg::write_link(&path, &plan, edition).map_err(|e| e.to_string());
+            Outcome::LinkWritten { path, result }
+        });
+    }
+
+    pub fn spawn_link_tiles_export(&mut self, plan: std::sync::Arc<astraeus_project::wfg::PackagePlan>, tile_samples: u32) {
+        let ed = self.edition();
+        if self.jobs.busy(Kind::File) || !self.dialogs.allow(ed.check_document(&self.doc)) || !self.dialogs.allow(ed.check_feature(astraeus_core::Feature::TiledExport)) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Writing Link tiles", false, move |_| {
+            use astraeus_project::wfg;
+            let Some(path) = rfd::FileDialog::new().add_filter("Tile set", &["json"]).set_file_name("world.tiles.json").save_file() else {
+                return Outcome::Cancelled;
+            };
+            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let name = path.file_name().map_or("world".into(), |n| n.to_string_lossy().into_owned());
+            let stem = name.strip_suffix(".tiles.json").or_else(|| name.strip_suffix(".json")).unwrap_or(&name).to_string();
+            let (tiles, manifest) = wfg::link_tiles(&plan, &stem, tile_samples);
+            let result = wfg::write_link_tiles(&dir, &stem, &tiles, &manifest, ed).map_err(|e| e.to_string());
+            Outcome::LinkWritten { path: dir.join(format!("{stem}.tiles.json")), result }
+        });
+    }
+
+    /// F52 (Pro): saves the flow map (`flow`) or the sediment map as a named mask.
+    pub fn save_analysis_mask(&mut self, flow: bool) {
+        if !self.dialogs.allow(self.edition().check_feature(astraeus_core::Feature::FlowMaps)) {
+            return;
+        }
+        if self.doc.named_masks.len() >= astraeus_core::document::MAX_NAMED_MASKS {
+            self.notify("At most 64 saved masks; delete one first.", true);
+            return;
+        }
+        let s = self.doc.spec;
+        let values = if flow { astraeus_core::analysis::flow_map(s.columns, s.rows, self.comp.heights()) } else { astraeus_core::analysis::sediment_map(&self.doc) };
+        if !flow && values.iter().all(|v| *v == 0.0) {
+            self.notify("No sediment yet: run hydraulic erosion first (it creates the layer the map reads).", true);
+            return;
+        }
+        let name = if flow { "Flow" } else { "Sediment" };
+        self.edit(&format!("{name} map"), |d| {
+            let id = d.alloc_id();
+            let values = astraeus_core::TiledRaster::from_slice(s.columns, s.rows, &values);
+            d.named_masks.push(astraeus_core::document::NamedMask { id, name: name.into(), values });
+        });
+        self.notify(format!("{name} map saved as a mask: Shape select › Saved masks."), false);
+    }
+
+    /// F50: applies an environment preset (noise layer, rules, sea level) as one undo step, with a fresh seed.
+    pub fn apply_terrain_preset(&mut self, p: &astraeus_core::presets::TerrainPreset) {
+        let ed = self.edition();
+        if !self.dialogs.allow(ed.check_layers(self.doc.layers.len() + 1)) {
+            return;
+        }
+        let comp = self.comp.clone();
+        let seed = (self.history.state_id() as u32).wrapping_mul(2654435761).wrapping_add(self.doc.layers.len() as u32);
+        let mut ok = false;
+        self.edit(&format!("Preset {}", p.name), |d| ok = p.apply(d, ed, &comp, seed).is_ok());
+        if ok {
+            self.masks_dirty = Some(self.doc.spec.full_rect());
+            self.notify(format!("{} applied: a noise layer, material rules{}. Delete or regenerate the layer to change it.", p.name, if p.sea.is_some() { " and a sea level" } else { "" }), false);
+        }
+    }
+
+    /// F31: sets the selected terrain to `height` (relative to the datum) in the active layer, weighted by the selection
+    /// and protection like every edit.
+    pub fn level_selection(&mut self, height: f32) {
+        let layer = self.doc.active_layer;
+        if let Err(e) = self.doc.editable_layer(layer) {
+            self.notify(e.to_string(), true);
+            return;
+        }
+        if !self.doc.selection_active {
+            return;
+        }
+        let full = self.doc.spec.full_rect();
+        let change: Vec<f32> = self.comp.heights().iter().map(|h0| height - h0).collect();
+        self.edit(&format!("Level selection to {height:.2}"), |d| {
+            let _ = d.apply_height_change(layer, full, &change);
+        });
+    }
+
+    /// F12 (Pro): writes the selected user stamp as a 16-bit PNG into the stamp library folder, loaded at start-up.
+    pub fn save_stamp_to_library(&mut self) {
+        if !self.dialogs.allow(self.edition().check_feature(astraeus_core::Feature::StampLibrary)) {
+            return;
+        }
+        let Some(s) = self.stamps.get(self.stamp_index).cloned() else { return };
+        let dir = stamp_library_dir();
+        let safe: String = s.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
+        let path = dir.join(format!("{}.png", safe.trim()));
+        let result = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
+            let mut bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut bytes, s.size, s.size);
+                enc.set_color(png::ColorType::Grayscale);
+                enc.set_depth(png::BitDepth::Sixteen);
+                let mut w = enc.write_header().map_err(|e| e.to_string())?;
+                let data: Vec<u8> = s.data.iter().flat_map(|v| ((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes()).collect();
+                w.write_image_data(&data).map_err(|e| e.to_string())?;
+            }
+            astraeus_project::format::save_bytes_atomically(&path, &bytes, |_| Ok(())).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(()) => self.notify(format!("Stamp {} saved to the library ({}).", s.name, path.display()), false),
+            Err(e) => self.notify(format!("Could not save the stamp: {e}"), true),
+        }
+    }
+
+    /// F11: save the current sculpt tool + brush as a preset file, or load one (`save = None`).
+    pub fn spawn_preset(&mut self, save: Option<astraeus_core::brush::BrushPreset>) {
         if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Brush preset", false, move |_| {
+            let dlg = rfd::FileDialog::new().add_filter("Astraeus brush preset", &["astbrush"]);
+            match save {
+                Some(p) => {
+                    let Some(mut path) = dlg.set_file_name(format!("{}.astbrush", p.name)).save_file() else { return Outcome::Cancelled };
+                    if path.extension().is_none() {
+                        path.set_extension("astbrush");
+                    }
+                    let result = astraeus_project::format::save_bytes_atomically(&path, p.to_json().as_bytes(), |_| Ok(())).map(|_| format!("Saved preset {}", path.display())).map_err(|e| e.to_string());
+                    Outcome::Preset { loaded: None, result }
+                }
+                None => {
+                    let Some(path) = dlg.pick_file() else { return Outcome::Cancelled };
+                    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| astraeus_core::brush::BrushPreset::from_json(&String::from_utf8_lossy(&b))) {
+                        Ok(p) => Outcome::Preset { result: Ok(format!("Loaded preset {}", p.name)), loaded: Some(p) },
+                        Err(e) => Outcome::Preset { loaded: None, result: Err(e) },
+                    }
+                }
+            }
+        });
+    }
+
+    /// F60: save the material rules as an `.astrules` file, or load one (`save = None`).
+    pub fn spawn_rules_file(&mut self, save: Option<astraeus_core::material::RuleSet>) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Material rules", false, move |_| {
+            let dlg = rfd::FileDialog::new().add_filter("Astraeus material rules", &["astrules"]);
+            match save {
+                Some(set) => {
+                    let Some(mut path) = dlg.set_file_name("rules.astrules").save_file() else { return Outcome::Cancelled };
+                    if path.extension().is_none() {
+                        path.set_extension("astrules");
+                    }
+                    let mut set = set;
+                    set.name = path.file_stem().map_or(set.name.clone(), |s| s.to_string_lossy().into_owned());
+                    let result = astraeus_project::format::save_bytes_atomically(&path, set.to_json().as_bytes(), |_| Ok(())).map(|_| format!("Saved rules {}", path.display())).map_err(|e| e.to_string());
+                    Outcome::Rules { loaded: None, result }
+                }
+                None => {
+                    let Some(path) = dlg.pick_file() else { return Outcome::Cancelled };
+                    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| astraeus_core::material::RuleSet::from_json(&String::from_utf8_lossy(&b))) {
+                        Ok(set) => Outcome::Rules { result: Ok(format!("Loaded rules {}", set.name)), loaded: Some(set) },
+                        Err(e) => Outcome::Rules { loaded: None, result: Err(e) },
+                    }
+                }
+            }
+        });
+    }
+
+    /// F69: save a material preset as an `.astmatset` file, or load and apply one (`save = None`).
+    pub fn spawn_material_preset_file(&mut self, save: Option<astraeus_core::material::MaterialPreset>) {
+        use astraeus_core::material::MaterialPreset;
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Material preset", false, move |_| {
+            let dlg = rfd::FileDialog::new().add_filter("Astraeus material preset", &["astmatset"]);
+            match save {
+                Some(p) => {
+                    let Some(mut path) = dlg.set_file_name(format!("{}.astmatset", p.name)).save_file() else { return Outcome::Cancelled };
+                    if path.extension().is_none() {
+                        path.set_extension("astmatset");
+                    }
+                    let result = astraeus_project::format::save_bytes_atomically(&path, p.to_json().as_bytes(), |_| Ok(())).map(|_| format!("Saved material preset {}", path.display())).map_err(|e| e.to_string());
+                    Outcome::MaterialPreset { loaded: None, result }
+                }
+                None => {
+                    let Some(path) = dlg.pick_file() else { return Outcome::Cancelled };
+                    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| MaterialPreset::from_json(&String::from_utf8_lossy(&b))) {
+                        Ok(p) => Outcome::MaterialPreset { result: Ok(format!("Applied material preset {}", p.name)), loaded: Some(p) },
+                        Err(e) => Outcome::MaterialPreset { loaded: None, result: Err(e) },
+                    }
+                }
+            }
+        });
+    }
+
+    /// F121/F122: replaces the document after a resample, crop or stitch; same file, unsaved, undo history cleared.
+    pub fn replace_keep_path(&mut self, d: Document, msg: String) {
+        if !self.dialogs.allow(self.edition().check_size(d.spec.columns, d.spec.rows)) {
+            return;
+        }
+        let path = self.project_path.clone();
+        self.replace_document(d, None, 2);
+        self.project_path = path;
+        self.saved_state = u64::MAX;
+        self.notify(msg, false);
+    }
+
+    /// F140: picks the `.astshare` path; the file is written on the next frame with that frame as thumbnail.
+    pub fn spawn_share_path(&mut self) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Share", false, move |_| {
+            match rfd::FileDialog::new().add_filter("Shared Astraeus project", &["astshare"]).set_file_name("terrain.astshare").save_file() {
+                Some(mut p) => {
+                    if p.extension().is_none() {
+                        p.set_extension("astshare");
+                    }
+                    Outcome::SharePath(p)
+                }
+                None => Outcome::Cancelled,
+            }
+        });
+    }
+
+    /// F140: reads a `.astshare` file back.
+    pub fn spawn_open_shared(&mut self) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Opening shared project", false, move |_| {
+            let Some(p) = rfd::FileDialog::new().add_filter("Shared Astraeus project", &["astshare"]).pick_file() else { return Outcome::Cancelled };
+            let r = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| astraeus_project::share::decode_share(&b)).map(|(d, t)| (Box::new(d), t));
+            Outcome::ShareOpened(r)
+        });
+    }
+
+    /// F129: writes the composite for another engine (Unity RAW, Unreal/Godot PNG16, OBJ) on a background thread.
+    pub fn spawn_engine_export(&mut self, engine: astraeus_project::engines::Engine, obj_step: u32) {
+        if self.jobs.busy(Kind::File) || !self.dialogs.allow(self.edition().check_document(&self.doc)) {
+            return;
+        }
+        let (ctx, comp) = (self.ctx.clone(), self.comp.clone());
+        self.jobs.spawn(&ctx, Kind::File, "Exporting", false, move |_| {
+            let ext = engine.extension();
+            let Some(mut path) = rfd::FileDialog::new().add_filter(engine.label(), &[ext]).set_file_name(format!("terrain.{ext}")).save_file() else { return Outcome::Cancelled };
+            if path.extension().is_none() {
+                path.set_extension(ext);
+            }
+            let r = astraeus_project::engines::export_engine(engine, &comp, &path, obj_step).map(|m| format!("{} export: {} ({m})", engine.label(), path.display()));
+            Outcome::EngineExported(r)
+        });
+    }
+
+    /// F128: picks an OBJ and samples its top surface on the terrain grid (centred; scaled or fitted).
+    pub fn spawn_obj_terrain(&mut self, studs_per_unit: f32, fit: bool) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let (ctx, s) = (self.ctx.clone(), self.doc.spec);
+        self.jobs.spawn(&ctx, Kind::File, "OBJ terrain", false, move |_| {
+            let Some(path) = rfd::FileDialog::new().add_filter("Wavefront OBJ", &["obj"]).pick_file() else { return Outcome::Cancelled };
+            let name = path.file_stem().map_or("mesh".into(), |s| s.to_string_lossy().into_owned());
+            let r = std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| astraeus_project::obj::parse_obj(&t))
+                .map(|m| (name, astraeus_project::obj::rasterize_top(&m, &s, studs_per_unit, fit)));
+            Outcome::ObjHeights(r)
+        });
+    }
+
+    /// F125: picks a colour image and fits it over the whole terrain footprint (row 0 = min Z, as heightmaps).
+    pub fn spawn_reference_image(&mut self) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let (ctx, s) = (self.ctx.clone(), self.doc.spec);
+        self.jobs.spawn(&ctx, Kind::File, "Reference image", false, move |_| {
+            let Some(path) = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "bmp"]).pick_file() else { return Outcome::Cancelled };
+            let name = path.file_name().map_or("image".into(), |s| s.to_string_lossy().into_owned());
+            let r = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| astraeus_project::decode::decode_rgba(&b))
+                .map(|(w, h, px)| (name, astraeus_project::decode::resample_rgba(w, h, &px, s.columns, s.rows)));
+            Outcome::ReferenceLoaded(r)
+        });
+    }
+
+    /// F123: picks project files and an output folder, then exports them all on a background thread.
+    pub fn spawn_batch_export(&mut self) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let (ctx, ed) = (self.ctx.clone(), self.edition());
+        self.jobs.spawn(&ctx, Kind::File, "Batch export", true, move |h| {
+            let Some(files) = rfd::FileDialog::new().set_title("Projects to export").add_filter("Astraeus project", &["astraeus"]).pick_files() else { return Outcome::Cancelled };
+            let Some(dir) = rfd::FileDialog::new().set_title("Output folder").pick_folder() else { return Outcome::Cancelled };
+            let mut out = Vec::new();
+            for (k, f) in files.iter().enumerate() {
+                if h.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                h.progress.store(((k as f32 / files.len() as f32) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+                out.push(astraeus_project::batch::export_one(f, &dir, ed).map_err(|e| format!("{}: {e}", f.display())));
+            }
+            Outcome::BatchDone(out)
+        });
+    }
+
+    /// F122: loads another project on a background thread to stitch it on `side`.
+    pub fn spawn_stitch(&mut self, side: astraeus_core::document::Side) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Stitch", false, move |_| {
+            let Some(path) = rfd::FileDialog::new().add_filter("Astraeus project", &["astraeus"]).pick_file() else { return Outcome::Cancelled };
+            let name = path.file_stem().map_or("project".into(), |s| s.to_string_lossy().into_owned());
+            match astraeus_project::project::load_document(&path) {
+                Ok((doc, _)) => Outcome::StitchLoaded(Ok((Box::new(doc), side, name))),
+                Err(e) => Outcome::StitchLoaded(Err(format!("Stitch: {e}"))),
+            }
+        });
+    }
+
+    /// F120: picks the before/after HTML file.
+    pub fn spawn_before_after_path(&mut self) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Before/after", false, move |_| {
+            match rfd::FileDialog::new().add_filter("Web page", &["html"]).set_file_name("before-after.html").save_file() {
+                Some(mut p) => {
+                    if p.extension().is_none() {
+                        p.set_extension("html");
+                    }
+                    Outcome::BeforeAfterPath(p)
+                }
+                None => Outcome::Cancelled,
+            }
+        });
+    }
+
+    /// F119: picks the folder for a recorded flythrough.
+    pub fn spawn_flythrough_dir(&mut self) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Flythrough", false, move |_| match rfd::FileDialog::new().set_title("Folder for the flythrough frames").pick_folder() {
+            Some(d) => Outcome::FlythroughDir(d),
+            None => Outcome::Cancelled,
+        });
+    }
+
+    /// F119: moves the camera along the flythrough for this frame; returns the frame to save when recording.
+    pub fn flythrough_tick(&mut self) -> Option<PathBuf> {
+        let (start, rec) = self.fly.clone()?;
+        let t = match &rec {
+            Some((_, k, n)) => *k as f32 / (*n - 1) as f32,
+            None => start.elapsed().as_secs_f32() / self.doc.flythrough_seconds.max(1.0),
+        };
+        let Some(b) = astraeus_core::document::flythrough_at(&self.doc.flythrough, t) else {
+            self.fly = None;
+            return None;
+        };
+        self.camera.target = glam::Vec3::from(b.target);
+        (self.camera.yaw, self.camera.pitch, self.camera.distance, self.camera.ortho) = (b.yaw, b.pitch, b.distance, b.ortho);
+        self.ctx.request_repaint();
+        match rec {
+            Some((dir, k, n)) => {
+                self.fly = if k + 1 < n { Some((start, Some((dir.clone(), k + 1, n)))) } else { None };
+                if self.fly.is_none() {
+                    self.notify(format!("Flythrough recorded: {n} frames in {}", dir.display()), false);
+                }
+                Some(dir.join(format!("fly_{:05}.png", k + 1)))
+            }
+            None => {
+                if t >= 1.0 {
+                    self.fly = None;
+                }
+                None
+            }
+        }
+    }
+
+    /// F114: picks a screenshot file (or a timelapse folder) on a background thread.
+    pub fn spawn_capture_path(&mut self, timelapse: bool) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Capture", false, move |_| {
+            let path = if timelapse {
+                rfd::FileDialog::new().set_title("Folder for the timelapse frames").pick_folder()
+            } else {
+                rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("terrain.png").save_file().map(|mut p| {
+                    if p.extension().is_none() {
+                        p.set_extension("png");
+                    }
+                    p
+                })
+            };
+            match path {
+                Some(path) => Outcome::CapturePath { path, timelapse },
+                None => Outcome::Cancelled,
+            }
+        });
+    }
+
+    /// F102: save layers as an `.astprops` prop set, or load one (`save = None`) and add its layers.
+    pub fn spawn_prop_set_file(&mut self, save: Option<astraeus_core::vegetation::PropSet>) {
+        use astraeus_core::vegetation::PropSet;
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Prop set", false, move |_| {
+            let dlg = rfd::FileDialog::new().add_filter("Astraeus prop set", &["astprops"]);
+            match save {
+                Some(p) => {
+                    let Some(mut path) = dlg.set_file_name(format!("{}.astprops", p.name)).save_file() else { return Outcome::Cancelled };
+                    if path.extension().is_none() {
+                        path.set_extension("astprops");
+                    }
+                    let result = astraeus_project::format::save_bytes_atomically(&path, p.to_json().as_bytes(), |_| Ok(())).map(|_| format!("Saved prop set {}", path.display())).map_err(|e| e.to_string());
+                    Outcome::PropSet { loaded: None, result }
+                }
+                None => {
+                    let Some(path) = dlg.pick_file() else { return Outcome::Cancelled };
+                    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| PropSet::from_json(&String::from_utf8_lossy(&b))) {
+                        Ok(p) => Outcome::PropSet { result: Ok(format!("Added prop set {} ({} layers)", p.name, p.layers.len())), loaded: Some(p) },
+                        Err(e) => Outcome::PropSet { loaded: None, result: Err(e) },
+                    }
+                }
+            }
+        });
+    }
+
+    /// F102: adds a loaded prop set's layers (one undo step); masks they reference are created empty.
+    pub fn add_prop_set(&mut self, p: astraeus_core::vegetation::PropSet) -> Result<(), String> {
+        let max = astraeus_core::vegetation::MAX_LAYERS;
+        if self.doc.vegetation.len() + p.layers.len() > max {
+            return Err(format!("a project holds at most {max} plant layers"));
+        }
+        let s = self.doc.spec;
+        self.veg.selected = p.layers.first().map(|l| l.uuid.clone());
+        self.edit(&format!("Add prop set {}", p.name), |d| {
+            for m in p.layers.iter().flat_map(|l| l.mask_refs()) {
+                d.veg_masks.entry(m).or_insert_with(|| astraeus_core::tiles::TiledRaster::new(s.columns, s.rows, 0));
+            }
+            d.vegetation.extend(p.layers);
+        });
+        Ok(())
+    }
+
+    /// F69: one undo step; the material view shows the result.
+    pub fn apply_material_preset(&mut self, p: &astraeus_core::material::MaterialPreset) {
+        self.edit(&format!("{} materials", p.name), |d| d.apply_material_preset(p));
+        self.view.color_mode = astraeus_render::ColorMode::Material;
+    }
+
+    /// Applies a preset: its sculpt tool becomes active and its settings replace the brush (symmetry is kept).
+    pub fn apply_preset(&mut self, p: &astraeus_core::brush::BrushPreset) {
+        self.brush = p.settings.sanitized();
+        self.tool = ToolId::Sculpt(p.tool);
+        self.workspace = crate::tools::Workspace::Shape;
+    }
+
+    /// F23: pick an image and turn it into the selection or the protection mask (black 0, white 1).
+    pub fn spawn_mask_image(&mut self, to_selection: bool) {
+        if self.jobs.busy(Kind::File) {
+            return;
+        }
+        let spec = self.doc.spec;
+        let ctx = self.ctx.clone();
+        self.jobs.spawn(&ctx, Kind::File, "Reading mask image", false, move |_| {
+            let Some(path) = rfd::FileDialog::new().add_filter("Mask image", &["png", "tif", "tiff", "exr", "pgm"]).pick_file() else {
+                return Outcome::Cancelled;
+            };
+            let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let result = astraeus_project::decode::decode_file(&path, None).map_err(|e| e.to_string()).and_then(|src| astraeus_project::import::mask_from_image(&src, spec));
+            Outcome::MaskImage { to_selection, name, result }
+        });
+    }
+
+    pub fn spawn_luau_export(&mut self, l: std::sync::Arc<astraeus_project::luau::LuauExport>) {
+        if self.jobs.busy(Kind::File) || !self.dialogs.allow(self.edition().check_document(&self.doc)) {
             return;
         }
         let ctx = self.ctx.clone();
@@ -864,6 +1629,78 @@ impl EditorApp {
         for o in self.jobs.poll() {
             match o {
                 Outcome::Cancelled => {}
+                Outcome::BeforeAfterPath(p) => self.ba_export = Some(p),
+                Outcome::SharePath(p) => self.share_export = Some(p),
+                Outcome::ShareOpened(Err(e)) => self.notify(format!("Open shared project: {e}"), true),
+                Outcome::ShareOpened(Ok((doc, thumb))) => {
+                    // Opened as an untitled project, so Save never writes into the share file.
+                    self.replace_document(*doc, None, 2);
+                    self.saved_state = u64::MAX;
+                    self.notify(format!("Opened a shared project ({} KB thumbnail). Save it to keep it as an .astraeus project.", thumb.len() / 1024), false);
+                }
+                Outcome::EngineExported(r) => match r {
+                    Ok(m) => self.notify(m, false),
+                    Err(e) => self.notify(format!("Export: {e}"), true),
+                },
+                Outcome::ObjHeights(Err(e)) => self.notify(format!("OBJ terrain: {e}"), true),
+                Outcome::ObjHeights(Ok((name, h))) => {
+                    let covered = h.iter().filter(|v| v.is_some()).count();
+                    if covered == 0 {
+                        self.notify("OBJ terrain: the mesh covers none of the terrain (check the scale).", true);
+                    } else {
+                        let (ed, comp, s) = (self.edition(), self.comp.heights().to_vec(), self.doc.spec);
+                        let delta: Vec<f32> = h.iter().zip(&comp).map(|(m, c)| m.map_or(0.0, |m| m - c)).collect();
+                        let mut res = Ok(0);
+                        self.edit(&format!("OBJ terrain {name}"), |d| {
+                            res = d.add_user_layer(ed, &format!("OBJ: {name}"), astraeus_core::LayerSource::Sculpt, Some(d.active_layer));
+                            if let Ok(id) = res
+                                && let Some(l) = d.layer_mut(id)
+                            {
+                                l.delta = astraeus_core::tiles::TiledRaster::from_slice(s.columns, s.rows, &delta);
+                                d.active_layer = id;
+                            }
+                        });
+                        match res {
+                            Ok(_) => self.notify(format!("OBJ terrain: new layer covering {:.0}% of the terrain.", covered as f32 * 100.0 / h.len() as f32), false),
+                            Err(l) => {
+                                self.dialogs.allow(Err(l));
+                            }
+                        }
+                    }
+                }
+                Outcome::ReferenceLoaded(Err(e)) => self.notify(format!("Reference image: {e}"), true),
+                Outcome::ReferenceLoaded(Ok((name, rgba))) => {
+                    self.renderer.upload_reference(&self.rs.queue, &rgba);
+                    self.reference = Some(name);
+                    self.view.reference_opacity = self.view.reference_opacity.max(0.5);
+                }
+                Outcome::BatchDone(lines) => {
+                    let bad = lines.iter().filter(|l| l.is_err()).count();
+                    let text: Vec<String> = lines.into_iter().map(|l| l.unwrap_or_else(|e| format!("failed: {e}"))).collect();
+                    self.notify(format!("Batch export: {} done, {bad} failed. {}", text.len() - bad, text.join(" · ")), bad > 0);
+                }
+                Outcome::StitchLoaded(Err(e)) => self.notify(e, true),
+                Outcome::StitchLoaded(Ok((doc, side, name))) => {
+                    let comp = doc.composite();
+                    let mut mats = Vec::new();
+                    doc.resolve_materials(&comp, doc.spec.full_rect(), &mut mats);
+                    match self.doc.stitched(&comp, &mats, side) {
+                        Ok(d) => self.replace_keep_path(d, format!("Stitched {name} on the {} side.", side.label())),
+                        Err(e) => self.notify(format!("Stitch: {e}"), true),
+                    }
+                }
+                Outcome::FlythroughDir(dir) => {
+                    let frames = (self.doc.flythrough_seconds * 30.0).round().max(2.0) as u32;
+                    self.fly = Some((Instant::now(), Some((dir, 0, frames))));
+                }
+                Outcome::CapturePath { path, timelapse } => {
+                    if timelapse {
+                        self.capture.timelapse = Some(crate::capture::Timelapse::new(path.clone(), self.capture.every_s));
+                        self.notify(format!("Recording a timelapse into {}", path.display()), false);
+                    } else {
+                        self.capture.shot = Some(path);
+                    }
+                }
                 Outcome::Saved { path, state_id, result } => match result {
                     Ok(()) => {
                         self.saved_state = state_id;
@@ -885,6 +1722,7 @@ impl EditorApp {
                         if v != 1 {
                             self.notify(format!("Opened {}", path.display()), false);
                         }
+                        self.explain_limits_after_open();
                     }
                     Err(e) => self.dialogs.error = Some((format!("Could not open {}", path.display()), e)),
                 },
@@ -936,6 +1774,66 @@ impl EditorApp {
                 Outcome::ImportDecoded { result } => self.import_decoded(result),
                 Outcome::ImportDone { mode, content, name, result } => self.import_committed(mode, result, content, name),
                 Outcome::PackageWritten { path, result, plan } => self.package_written(path, result, &plan),
+                Outcome::Rules { loaded, result } => match result {
+                    Ok(msg) => {
+                        if let Some(set) = loaded {
+                            self.edit(&format!("Load rules {}", set.name), |d| {
+                                d.material_rules = set.rules;
+                                d.default_material = set.default_material;
+                            });
+                        }
+                        self.notify(msg, false);
+                    }
+                    Err(e) => self.notify(format!("Material rules: {e}"), true),
+                },
+                Outcome::PropSet { loaded, result } => match result {
+                    Ok(msg) => match loaded.map(|p| self.add_prop_set(p)) {
+                        Some(Err(e)) => self.notify(format!("Prop set: {e}"), true),
+                        _ => self.notify(msg, false),
+                    },
+                    Err(e) => self.notify(format!("Prop set: {e}"), true),
+                },
+                Outcome::MaterialPreset { loaded, result } => match result {
+                    Ok(msg) => {
+                        if let Some(p) = loaded {
+                            self.apply_material_preset(&p);
+                        }
+                        self.notify(msg, false);
+                    }
+                    Err(e) => self.notify(format!("Material preset: {e}"), true),
+                },
+                Outcome::Preset { loaded, result } => match result {
+                    Ok(msg) => {
+                        if let Some(p) = loaded {
+                            self.apply_preset(&p);
+                        }
+                        self.notify(msg, false);
+                    }
+                    Err(e) => self.notify(format!("Brush preset: {e}"), true),
+                },
+                Outcome::MaskImage { to_selection, name, result } => match result {
+                    Ok(v) if v.len() == self.doc.spec.sample_count() => {
+                        let c = self.doc.spec.columns as usize;
+                        self.edit(&format!("Mask from {name}"), |d| {
+                            if to_selection {
+                                d.combine_selection(&v, astraeus_core::MaskCombine::Replace);
+                            } else {
+                                let full = d.spec.full_rect();
+                                d.protect.update_rect(full, |i, j, p| *p = v[j as usize * c + i as usize]);
+                            }
+                        });
+                        self.notify(format!("{} loaded from {name} (black = 0, white = 1).", if to_selection { "Selection" } else { "Protection" }), false);
+                    }
+                    Ok(_) => self.notify("The mask does not match the terrain grid.", true),
+                    Err(e) => self.dialogs.error = Some(("Mask image could not be read".into(), e)),
+                },
+                Outcome::LinkWritten { path, result } => match result {
+                    Ok(n) => {
+                        self.dialogs.export = None;
+                        self.notify(format!("Wrote Link package {} ({:.2} MB). Import it with the Astraeus Link plugin in Studio.", path.display(), n as f64 / 1e6), false);
+                    }
+                    Err(e) => self.dialogs.error = Some(("Link package export failed — no file was replaced".into(), e)),
+                },
                 Outcome::LuauWritten { path, result } => match result {
                     Ok(n) => self.notify(format!("Wrote generated Luau {} ({} KB)", path.display(), n / 1024), false),
                     Err(e) => self.dialogs.error = Some(("Luau export failed".into(), e)),
@@ -1013,6 +1911,12 @@ impl EditorApp {
             Command::Save => self.spawn_save(false),
             Command::SaveAs => self.spawn_save(true),
             Command::Export => self.dialogs.open_export(&self.comp),
+            Command::ExportLink => {
+                self.dialogs.open_export(&self.comp);
+                if let Some(f) = self.dialogs.export.as_mut() {
+                    f.target = crate::dialogs::ExportTarget::Link;
+                }
+            }
             Command::ImportMesh => {
                 if !self.jobs.busy(Kind::File) {
                     let ctx = self.ctx.clone();
@@ -1034,6 +1938,7 @@ impl EditorApp {
             }
             Command::Settings => self.dialogs.settings = true,
             Command::Shortcuts => self.dialogs.shortcuts = true,
+            Command::Help => self.dialogs.help = Some(self.dialogs.help.unwrap_or(1)),
             Command::Palette => self.dialogs.open_palette(),
             Command::Quit => {
                 if self.allow_close || self.guard_unsaved(Command::Quit) {
@@ -1048,11 +1953,29 @@ impl EditorApp {
                     return;
                 }
                 self.tool = t;
+                self.workspace = Workspace::of(t);
+                self.welcome = false;
                 self.placing = None;
                 if t != ToolId::Ramp {
                     self.ramp = Default::default();
                 }
                 self.view.show_layer_mask = t == ToolId::Protect && self.mask_to_layer;
+            }
+            Command::Workspace(w) => {
+                if busy_op {
+                    return;
+                }
+                self.workspace = w;
+                self.welcome = false;
+                match w.tools().first() {
+                    Some(&first) if Workspace::of(self.tool) != w => self.run(Command::Tool(first)),
+                    Some(_) => {}
+                    // Settings-only tabs: nothing is being placed, and clicks in the view only navigate.
+                    None => {
+                        self.placing = None;
+                        self.ramp = Default::default();
+                    }
+                }
             }
             Command::FrameAll => self.frame_terrain(),
             Command::FrameSelection => self.frame_selection(),
@@ -1080,14 +2003,23 @@ impl EditorApp {
             }
             Command::ColorMode(m) => self.view.color_mode = m,
             Command::AddLayer => {
+                let ed = self.edition();
+                if !self.dialogs.allow(ed.check_layers(self.doc.layers.len() + 1)) {
+                    return;
+                }
                 let active = self.doc.active_layer;
                 self.edit("Add layer", |d| {
                     let n = d.layers.len() + 1;
-                    let id = d.add_layer(&format!("Layer {n}"), LayerSource::Sculpt, Some(active));
-                    d.active_layer = id;
+                    if let Ok(id) = d.add_user_layer(ed, &format!("Layer {n}"), LayerSource::Sculpt, Some(active)) {
+                        d.active_layer = id;
+                    }
                 });
             }
             Command::DuplicateLayer => {
+                let ed = self.edition();
+                if !self.dialogs.allow(ed.check_layers(self.doc.layers.len() + 1)) {
+                    return;
+                }
                 let active = self.doc.active_layer;
                 self.edit("Duplicate layer", |d| {
                     if let Some(i) = d.layer_index(active) {
@@ -1095,8 +2027,9 @@ impl EditorApp {
                         l.id = d.alloc_id();
                         l.name = format!("{} copy", l.name);
                         let id = l.id;
-                        d.layers.insert(i + 1, l);
-                        d.active_layer = id;
+                        if d.insert_user_layer(ed, i + 1, l).is_ok() {
+                            d.active_layer = id;
+                        }
                     }
                 });
             }
@@ -1177,7 +2110,19 @@ impl EditorApp {
                 });
             }
             Command::Noise => self.dialogs.open_operation(OperationSpec::Noise { params: Default::default(), scope: Scope::WholeTerrain }, None),
-            Command::Thermal => self.dialogs.open_operation(OperationSpec::Thermal { params: Default::default(), scope: Scope::WholeTerrain }, None),
+            Command::Thermal => {
+                let mut params = astraeus_core::erosion::ThermalParams::default();
+                if !self.edition().is_pro() {
+                    params.iterations = params.iterations.min(astraeus_core::limits::FREE_MAX_THERMAL_ITERATIONS);
+                }
+                self.dialogs.open_operation(OperationSpec::Thermal { params, scope: Scope::WholeTerrain }, None)
+            }
+            Command::ShareProject => self.spawn_share_path(),
+            Command::OpenShared => {
+                if !busy_op && self.guard_unsaved(Command::OpenShared) {
+                    self.spawn_open_shared();
+                }
+            }
             Command::NewFromHeightmap => {
                 if !busy_op && self.guard_unsaved(Command::NewFromHeightmap) {
                     self.start_import(crate::import_ui::ImportMode::NewProject);
@@ -1206,6 +2151,7 @@ impl EditorApp {
             }
             Command::ApplyRamp => match self.tool {
                 ToolId::Ramp => crate::viewport::apply_ramp(self),
+                ToolId::SelectRect => crate::viewport::finish_polygon(self),
                 ToolId::Spline(_) => self.finish_spline(false),
                 _ => {}
             },
@@ -1253,6 +2199,11 @@ impl EditorApp {
                     self.edit("Delete mesh", |d| d.meshes.retain(|m| m.id != id));
                 }
             }
+            (ToolId::Marker, _, _) => {
+                if let Some(id) = self.selected_marker.take() {
+                    self.edit("Delete marker", |d| d.markers.retain(|m| m.id != id));
+                }
+            }
             _ => {}
         }
     }
@@ -1296,10 +2247,9 @@ impl EditorApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn generate_mask(&mut self, to_selection: bool, by_slope: bool, lo: f32, hi: f32, feather: f32, combine: MaskCombine) {
+    pub fn generate_mask(&mut self, to_selection: bool, measure: astraeus_core::document::MaskMeasure, lo: f32, hi: f32, feather: f32, combine: MaskCombine) {
         let comp = self.comp.clone();
-        let spacing = self.doc.spec.spacing;
-        let label = format!("{} from {}", if to_selection { "Selection" } else { "Protection" }, if by_slope { "slope" } else { "height" });
+        let label = format!("{} from {}", if to_selection { "Selection" } else { "Protection" }, measure.label().to_lowercase());
         self.edit(&label, |d| {
             let full = d.spec.full_rect();
             if to_selection && !d.selection_active {
@@ -1307,14 +2257,31 @@ impl EditorApp {
             }
             let target = if to_selection { &mut d.selection } else { &mut d.protect };
             target.update_rect(full, |i, j, v| {
-                let x = if by_slope { astraeus_core::document::slope_deg(&comp, i, j, spacing) } else { comp.get(i, j) };
-                *v = combine.apply(*v, astraeus_core::document::band(x, lo, hi, feather));
+                *v = combine.apply(*v, astraeus_core::document::band(measure.value(&comp, i, j), lo, hi, feather));
             });
             if to_selection {
                 d.selection_active = true;
             }
         });
     }
+}
+
+/// The stamp library (F12): `%LOCALAPPDATA%\Astraeus Terrain Studio\stamps`.
+pub fn stamp_library_dir() -> PathBuf {
+    crate::jobs::autosave_dir().with_file_name("stamps")
+}
+
+/// Built-in stamps followed by every PNG in the library folder (unreadable files are skipped).
+pub fn load_stamps() -> Vec<Stamp> {
+    let mut v = Stamp::builtins();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(stamp_library_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))).collect();
+    files.sort();
+    for p in files.iter().take(64) {
+        if let Ok(s) = load_gray_png(p).and_then(|(name, w, h, vals)| Stamp::from_gray(&name, w, h, &vals)) {
+            v.push(s);
+        }
+    }
+    v
 }
 
 /// Loads a PNG as normalised gray values (8/16-bit; colour images use the red channel).
@@ -1349,7 +2316,8 @@ impl eframe::App for EditorApp {
         let t0 = Instant::now();
         self.poll_jobs();
         let close = ctx.input(|i| i.viewport().close_requested());
-        if close && self.script.is_none() {
+        // Snapshot runs close themselves and must never delete the user's real autosave checkpoints.
+        if close && self.script.is_none() && self.snapshot.is_none() {
             if self.is_dirty() && !self.allow_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialogs.confirm = Some(Command::Quit);
@@ -1364,22 +2332,13 @@ impl eframe::App for EditorApp {
             self.script = Some(s);
         }
 
-        let bar = egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(8, 3));
-        egui::Panel::top("commands").frame(bar).exact_size(32.0).show(ui, |ui| crate::panels::top_bar(self, ui));
-        egui::Panel::bottom("status").frame(bar).exact_size(26.0).show(ui, |ui| crate::panels::status_bar(self, ui));
-        let side = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(5, 4));
-        let mut left = self.settings.left_panel;
-        egui::Panel::left("tools").frame(side).resizable(false).exact_size(58.0).show_collapsible(ui, &mut left, |ui| crate::panels::tool_strip(self, ui));
-        self.settings.left_panel = left;
-        let mut right = self.settings.right_panel;
-        egui::Panel::right("properties")
-            .frame(side.inner_margin(egui::Margin::symmetric(10, 6)))
-            .resizable(true)
-            .default_size(310.0)
-            .size_range(250.0..=560.0)
-            .show_collapsible(ui, &mut right, |ui| crate::panels::right_panel(self, ui));
-        self.settings.right_panel = right;
+        // The 3D view fills the window; all chrome floats over it, so the view never shifts.
         egui::CentralPanel::no_frame().show(ui, |ui| crate::viewport::viewport_ui(self, ui));
+        if !self.clean_view {
+            crate::panels::chrome(self, &ctx);
+            crate::panels::welcome(self, &ctx);
+            crate::panels::tool_windows(self, &ctx);
+        }
         crate::dialogs::show(self, &ctx);
         crate::import_ui::show(self, &ctx);
 
@@ -1404,6 +2363,13 @@ impl eframe::App for EditorApp {
                 self.allow_close = true;
             }
             ctx.request_repaint();
+        }
+        if let Some(mut s) = self.snapshot.take() {
+            if s.tick(self, &ctx) {
+                self.snapshot = Some(s);
+            } else {
+                self.allow_close = true;
+            }
         }
     }
 }

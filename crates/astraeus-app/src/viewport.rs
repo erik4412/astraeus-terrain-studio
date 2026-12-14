@@ -1,6 +1,6 @@
 //! Viewport: input routing per tool, picking, overlays and the 3D render call.
 
-use astraeus_core::document::{Document, MaskCombine, rect_mask_value};
+use astraeus_core::document::{Document, MaskCombine, SelectShape, ellipse_polygon, simplify_lasso};
 use astraeus_core::ops::{RampParams, ramp_change, stamp_change};
 use astraeus_core::spline::{ControlPoint, IssueKind, Spline, SplineKind, world_rect};
 use astraeus_core::stamp::StampPlacement;
@@ -24,14 +24,156 @@ pub struct ActiveStroke {
 pub enum ActiveOp {
     None,
     Stroke(Box<ActiveStroke>),
-    RectSelect { start: Vec3, end: Vec3, combine: MaskCombine },
+    /// Rectangle or ellipse drag (F20 shape select).
+    RectSelect { start: Vec3, end: Vec3, combine: MaskCombine, ellipse: bool },
+    /// Freehand lasso: world x/z points while dragging.
+    Lasso { points: Vec<[f32; 2]>, combine: MaskCombine },
+    /// Grab / lift brush (F18): the document and composite when the drag began; every move rebuilds the change.
+    Grab { start: Vec3, start_screen: [f32; 2], before: Box<Document>, orig: Box<astraeus_core::Heightfield>, lift: bool, layer: u64 },
     DragPoint { spline: u64, index: usize, before: Box<Document> },
     DragMesh { id: u64, before: Box<Document>, offset: Vec3 },
+    /// Path painter (F81): world x/z points of the stroke so far.
+    PathPaint { points: Vec<[f32; 2]> },
 }
 
 impl ActiveOp {
     pub fn is_none(&self) -> bool {
         matches!(self, ActiveOp::None)
+    }
+}
+
+/// Path painter settings (F81): strip width, falloff beyond it, and the material painted on the strip.
+#[derive(Clone, Copy)]
+pub struct PathPaint {
+    pub width: f32,
+    pub softness: f32,
+    pub material: Option<astraeus_core::Material>,
+}
+
+impl Default for PathPaint {
+    fn default() -> Self {
+        Self { width: 6.0, softness: 4.0, material: Some(astraeus_core::Material::Ground) }
+    }
+}
+
+/// Line of sight tool (F91): viewer and target points (on the ground), eye and target heights above the ground,
+/// and the last result: `Some(None)` visible, `Some(Some(p))` blocked at p (world).
+#[derive(Clone)]
+pub struct SightCheck {
+    pub a: Option<Vec3>,
+    pub b: Option<Vec3>,
+    pub eye: f32,
+    pub target: f32,
+    pub result: Option<Option<Vec3>>,
+}
+
+impl Default for SightCheck {
+    fn default() -> Self {
+        Self { a: None, b: None, eye: 5.0, target: 3.0, result: None }
+    }
+}
+
+/// Runs the line-of-sight check between the two points on the current composite.
+pub fn check_sight(app: &mut EditorApp) {
+    let (Some(a), Some(b)) = (app.sight.a, app.sight.b) else { return };
+    let oy = app.doc.spec.origin[1];
+    let (ea, eb) = ([a.x, a.y - oy + app.sight.eye, a.z], [b.x, b.y - oy + app.sight.target, b.z]);
+    app.sight.result = Some(astraeus_core::route::line_of_sight(&app.comp, ea, eb).map(|p| Vec3::new(p[0], p[1] + oy, p[2])));
+}
+
+fn paint_profile_line(app: &EditorApp, painter: &egui::Painter) {
+    if app.tool != ToolId::Profile {
+        return;
+    }
+    let pts: Vec<Pos2> = app.profile_line.iter().flatten().filter_map(|p| project(app, *p)).collect();
+    if pts.len() == 2 {
+        painter.line_segment([pts[0], pts[1]], UiStroke::new(2.5, theme::accent()));
+    }
+    for (q, label) in pts.iter().zip(["A", "B"]) {
+        painter.circle(*q, 7.0, theme::accent(), UiStroke::new(1.5, Color32::from_rgb(20, 20, 24)));
+        painter.text(*q, Align2::CENTER_CENTER, label, FontId::proportional(10.0), Color32::from_rgb(20, 20, 24));
+    }
+}
+
+fn paint_sight(app: &EditorApp, painter: &egui::Painter) {
+    if app.tool != ToolId::Sight {
+        return;
+    }
+    let (ea, eb) = (app.sight.a.map(|p| p + Vec3::Y * app.sight.eye), app.sight.b.map(|p| p + Vec3::Y * app.sight.target));
+    if let (Some(a), Some(b), Some(r)) = (ea, eb, &app.sight.result) {
+        let (green, red) = (Color32::from_rgb(80, 220, 120), theme::warn());
+        let mid = r.unwrap_or(b);
+        if let (Some(p), Some(q)) = (project(app, a), project(app, mid)) {
+            painter.line_segment([p, q], UiStroke::new(3.0, green));
+        }
+        if let Some(m) = r
+            && let (Some(p), Some(q)) = (project(app, *m), project(app, b))
+        {
+            painter.line_segment([p, q], UiStroke::new(3.0, red));
+            painter.circle_filled(p, 5.0, red);
+        }
+    }
+    for (p, label) in [(ea, "Eye"), (eb, "Target")] {
+        if let Some(q) = p.and_then(|p| project(app, p)) {
+            painter.circle(q, 6.0, theme::accent(), UiStroke::new(1.5, Color32::from_rgb(20, 20, 24)));
+            painter.text(q + egui::vec2(0.0, -14.0), Align2::CENTER_CENTER, label, FontId::proportional(11.0), theme::accent());
+        }
+    }
+}
+
+/// Route check tool (F8): two clicked points, the slope limit, and the last result (route in world space and its
+/// length), or `Some(None)` when no walkable route exists.
+#[derive(Clone)]
+pub struct RouteCheck {
+    pub a: Option<Vec3>,
+    pub b: Option<Vec3>,
+    pub max_slope_deg: f32,
+    pub result: Option<Option<(Vec<Vec3>, f32)>>,
+}
+
+impl Default for RouteCheck {
+    fn default() -> Self {
+        Self { a: None, b: None, max_slope_deg: 40.0, result: None }
+    }
+}
+
+/// Runs the route search between the two points on the current composite.
+pub fn check_route(app: &mut EditorApp) {
+    let (Some(a), Some(b)) = (app.route.a, app.route.b) else { return };
+    let s = app.doc.spec;
+    let cell = |p: Vec3| {
+        let (gx, gz) = s.world_to_grid(p.x, p.z);
+        ((gx.round().max(0.0) as u32).min(s.columns - 1), (gz.round().max(0.0) as u32).min(s.rows - 1))
+    };
+    // shortcut: runs on the UI thread (≈ tens of ms at 512², seconds at 4096²); move to a job if large maps stall.
+    let h = app.comp.heights();
+    let found = astraeus_core::route::find_route(&s, h, cell(a), cell(b), app.route.max_slope_deg);
+    let oy = s.origin[1];
+    app.route.result = Some(found.map(|r| {
+        let len = astraeus_core::route::route_length(&s, h, &r);
+        let pts = r.iter().map(|&(i, j)| {
+            let (x, z) = s.sample_xz(i, j);
+            Vec3::new(x, h[(j * s.columns + i) as usize] + oy + 0.3, z)
+        });
+        (pts.collect(), len)
+    }));
+}
+
+fn paint_route(app: &EditorApp, painter: &egui::Painter) {
+    if app.tool != ToolId::Route {
+        return;
+    }
+    let ok = matches!(app.route.result, Some(Some(_)));
+    if let Some(Some((pts, _))) = &app.route.result {
+        let line: Vec<Pos2> = pts.iter().filter_map(|p| project(app, *p)).collect();
+        painter.add(egui::Shape::line(line, UiStroke::new(3.0, Color32::from_rgb(80, 220, 120))));
+    }
+    for (p, label) in [(app.route.a, "A"), (app.route.b, "B")] {
+        if let Some(q) = p.and_then(|p| project(app, p)) {
+            let c = if app.route.result.is_some() && !ok { theme::warn() } else { theme::accent() };
+            painter.circle(q, 7.0, c, UiStroke::new(1.5, Color32::from_rgb(20, 20, 24)));
+            painter.text(q, Align2::CENTER_CENTER, label, FontId::proportional(10.0), Color32::from_rgb(20, 20, 24));
+        }
     }
 }
 
@@ -212,8 +354,12 @@ fn place_stamp(app: &mut EditorApp, at: Vec3, sign: f32) {
         return;
     }
     let Some(stamp) = app.stamps.get(app.stamp_index).cloned() else { return };
+    let blend = app.stamp_blend;
+    if (stamp.pro || blend != astraeus_core::stamp::StampBlend::Add) && !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::StampLibrary)) {
+        return;
+    }
     let place = StampPlacement { x: at.x, z: at.z, radius: app.brush.radius, rotation_deg: app.stamp_rotation, intensity: app.stamp_intensity };
-    let (rect, change) = stamp_change(&app.doc, &stamp, &place, sign);
+    let (rect, change) = stamp_change(&app.doc, &app.comp, &stamp, &place, sign, blend);
     let before = app.doc.clone();
     if app.doc.apply_height_change(layer, rect, &change).unwrap_or(false) {
         app.after_change(&before);
@@ -227,8 +373,37 @@ fn begin(app: &mut EditorApp, at: [f32; 2], shift: bool, ctrl: bool, now: f64) {
     match app.tool {
         ToolId::Sculpt(tool) => {
             let Some(p) = hit else { return };
-            let op = DabOp::resolve(tool, shift, ctrl, &app.brush, rel(app, p));
+            if tool == astraeus_core::Tool::Dunes && !shift && !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::DuneBrush)) {
+                return;
+            }
+            if tool == astraeus_core::Tool::Hydro && !shift && !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::HydraulicErosion)) {
+                return;
+            }
+            let mut op = DabOp::resolve(tool, shift, ctrl, &app.brush, rel(app, p));
+            if tool == astraeus_core::Tool::Slope && !shift {
+                // Anchor the slope plane at the start point, falling along the local downhill direction (F30).
+                let sp = app.doc.spec.spacing;
+                let h = |x: f32, z: f32| app.comp.surface_height(x, z);
+                let grad = match (h(p.x + sp, p.z), h(p.x - sp, p.z), h(p.x, p.z + sp), h(p.x, p.z - sp)) {
+                    (Some(e), Some(w), Some(n), Some(s)) => ((e - w) / (2.0 * sp), (n - s) / (2.0 * sp)),
+                    _ => (0.0, 0.0),
+                };
+                op = DabOp::slope(&app.brush, ctrl, p.x, p.z, rel(app, p), grad);
+            }
             start_stroke(app, StrokeKind::Height { op, layer: app.doc.active_layer }, p, at, now);
+        }
+        ToolId::Biome => {
+            let Some(p) = hit else { return };
+            if !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::Biomes)) {
+                return;
+            }
+            let b = app.biome;
+            if !b.is_set_up(&app.doc) {
+                let seed = app.doc.next_id as u32;
+                app.edit(&format!("Add {} biome", b.label()), |d| b.set_up(d, seed));
+                app.notify(format!("{} biome added: its material rules (Paint tab) and plant layers (Plants tab) apply inside what you paint.", b.label()), false);
+            }
+            start_stroke(app, StrokeKind::Paint { target: PaintTarget::Biome(b), erase: ctrl, opacity: 1.0 }, p, at, now);
         }
         ToolId::Protect | ToolId::SelectBrush | ToolId::Material => {
             let Some(p) = hit else { return };
@@ -241,9 +416,37 @@ fn begin(app: &mut EditorApp, at: [f32; 2], shift: bool, ctrl: bool, now: f64) {
             start_stroke(app, StrokeKind::Paint { target, erase: ctrl, opacity: app.mask_opacity }, p, at, now);
         }
         ToolId::SelectRect => {
-            if let Some(p) = hit {
-                let combine = if shift { MaskCombine::Union } else if ctrl { MaskCombine::Subtract } else { MaskCombine::Replace };
-                app.op = ActiveOp::RectSelect { start: p, end: p, combine };
+            let Some(p) = hit else { return };
+            let combine = match (shift, ctrl) {
+                (true, true) => MaskCombine::Intersect,
+                (true, false) => MaskCombine::Union,
+                (false, true) => MaskCombine::Subtract,
+                _ => app.select_combine,
+            };
+            match app.select_shape {
+                SelectShape::Rectangle | SelectShape::Ellipse => {
+                    app.op = ActiveOp::RectSelect { start: p, end: p, combine, ellipse: app.select_shape == SelectShape::Ellipse };
+                }
+                SelectShape::Lasso => app.op = ActiveOp::Lasso { points: vec![[p.x, p.z]], combine },
+                SelectShape::Magic => {
+                    let s = app.doc.spec;
+                    let (gx, gz) = s.world_to_grid(p.x, p.z);
+                    let seed = ((gx.round().max(0.0) as u32).min(s.columns - 1), (gz.round().max(0.0) as u32).min(s.rows - 1));
+                    let m = app.magic;
+                    let values = astraeus_core::document::magic_mask(&app.comp, seed, m.by_slope, m.tolerance, m.soft, m.contiguous);
+                    app.edit("Magic selection", |d| d.combine_selection(&values, combine));
+                }
+                SelectShape::Polygon => {
+                    let close = app.polygon_select.as_ref().is_some_and(|(pts, _)| {
+                        let oy = p.y;
+                        pts.len() >= 3 && project(app, Vec3::new(pts[0][0], oy, pts[0][1])).is_some_and(|q| q.distance(pos2(at[0], at[1])) <= 10.0)
+                    });
+                    match &mut app.polygon_select {
+                        _ if close => finish_polygon(app),
+                        Some((pts, _)) => pts.push([p.x, p.z]),
+                        None => app.polygon_select = Some((vec![[p.x, p.z]], combine)),
+                    }
+                }
             }
         }
         ToolId::Ramp => {
@@ -302,11 +505,15 @@ fn begin(app: &mut EditorApp, at: [f32; 2], shift: bool, ctrl: bool, now: f64) {
                     return;
                 }
             }
+            let ed = app.edition();
+            if !app.dialogs.allow(ed.check_splines(app.doc.splines.len() + 1)) {
+                return;
+            }
             let mut id = 0;
             app.edit(&format!("New {}", kind.slug()), |d| {
                 id = d.alloc_id();
                 let n = d.splines.iter().filter(|s| s.kind == kind).count() + 1;
-                d.splines.push(Spline::new(id, kind, format!("{} {n}", kind.label()), cp));
+                let _ = d.add_spline(ed, Spline::new(id, kind, format!("{} {n}", kind.label()), cp));
             });
             app.selected_spline = Some(id);
             app.selected_point = Some(0);
@@ -321,6 +528,207 @@ fn begin(app: &mut EditorApp, at: [f32; 2], shift: bool, ctrl: bool, now: f64) {
             }
             None => app.selected_mesh = None,
         },
+        ToolId::Pad => {
+            let Some(p) = hit else { return };
+            let layer = app.doc.active_layer;
+            if let Err(e) = app.doc.editable_layer(layer) {
+                app.notify(e.to_string(), true);
+                return;
+            }
+            let level = if ctrl { app.brush.flatten_elevation } else { rel(app, p) };
+            let (rect, change) = astraeus_core::ops::pad_change(&app.comp, p.x, p.z, level, &app.pad);
+            let before = app.doc.clone();
+            let (_, w) = astraeus_core::ops::pad_weights(&app.doc.spec, p.x, p.z, &app.pad);
+            app.doc.mark_clearing(rect, &w); // F101: plant layers with clearings skip the pad
+            let _ = app.doc.apply_height_change(layer, rect, &change); // editable checked above
+            {
+                app.after_change(&before);
+                app.commit("Building pad");
+            }
+        }
+        ToolId::Crater => {
+            let Some(p) = hit else { return };
+            if !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::CraterTool)) {
+                return;
+            }
+            let layer = app.doc.active_layer;
+            if let Err(e) = app.doc.editable_layer(layer) {
+                app.notify(e.to_string(), true);
+                return;
+            }
+            let (rect, change) = astraeus_core::ops::crater_change(&app.comp, p.x, p.z, app.brush.radius, &app.crater);
+            app.crater.seed = app.crater.seed.wrapping_add(1);
+            let before = app.doc.clone();
+            if app.doc.apply_height_change(layer, rect, &change).unwrap_or(false) {
+                app.after_change(&before);
+                app.commit("Crater");
+            }
+        }
+        ToolId::Grab => {
+            let Some(p) = hit else { return };
+            let layer = app.doc.active_layer;
+            if let Err(e) = app.doc.editable_layer(layer) {
+                app.notify(e.to_string(), true);
+                return;
+            }
+            app.op = ActiveOp::Grab { start: p, start_screen: at, before: Box::new(app.doc.clone()), orig: Box::new(app.comp.clone()), lift: ctrl, layer };
+        }
+        ToolId::PathPaint => {
+            let Some(p) = hit else { return };
+            if let Err(e) = app.doc.editable_layer(app.doc.active_layer) {
+                app.notify(e.to_string(), true);
+                return;
+            }
+            app.op = ActiveOp::PathPaint { points: vec![[p.x, p.z]] };
+        }
+        ToolId::Profile => {
+            let Some(p) = hit else { return };
+            app.profile_line = match app.profile_line {
+                [Some(a), None] => [Some(a), Some(p)],
+                _ => [Some(p), None],
+            };
+        }
+        ToolId::Sight => {
+            let Some(p) = hit else { return };
+            if !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::LineOfSight)) {
+                return;
+            }
+            if app.sight.a.is_none() || app.sight.b.is_some() {
+                app.sight = SightCheck { a: Some(p), eye: app.sight.eye, target: app.sight.target, ..Default::default() };
+            } else {
+                app.sight.b = Some(p);
+                check_sight(app);
+            }
+        }
+        ToolId::Route => {
+            let Some(p) = hit else { return };
+            if app.route.a.is_none() || app.route.b.is_some() {
+                app.route = crate::viewport::RouteCheck { a: Some(p), max_slope_deg: app.route.max_slope_deg, ..Default::default() };
+            } else {
+                app.route.b = Some(p);
+                check_route(app);
+            }
+        }
+        ToolId::Marker => {
+            if let Some(id) = pick_marker(app, at) {
+                app.selected_marker = Some(id);
+                return;
+            }
+            let Some(p) = hit else { return };
+            if !app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::Markers)) {
+                return;
+            }
+            if app.doc.markers.len() >= astraeus_core::markers::MAX_MARKERS {
+                app.notify(format!("A project holds at most {} markers.", astraeus_core::markers::MAX_MARKERS), true);
+                return;
+            }
+            let kind = app.marker_kind;
+            let mut id = 0;
+            app.edit(&format!("Place {} marker", kind.label().to_lowercase()), |d| {
+                id = d.alloc_id();
+                let name = astraeus_core::markers::next_name(&d.markers, kind);
+                d.markers.push(astraeus_core::markers::Marker::new(id, kind, name, [p.x, p.y - oy, p.z]));
+            });
+            app.selected_marker = Some(id);
+        }
+    }
+}
+
+/// Lake filler (F44): a lake seeded at the click, its surface just under the basin's spill level.
+fn fill_basin_at(app: &mut EditorApp, at: [f32; 2]) {
+    let Some(p) = pick_at(app, at) else { return };
+    let s = app.doc.spec;
+    let seed = astraeus_core::water::nearest_sample(&s, p.x as f64, p.z as f64);
+    let Some(level) = astraeus_core::water::spill_level(&s, app.comp.heights(), seed) else {
+        app.notify("That spot is not in a basin: water would run off. Click inside a hollow.", true);
+        return;
+    };
+    let surface = level - 0.1; // just under the rim, so the fill stays in this basin
+    app.edit("Fill basin with a lake", |d| {
+        let id = d.alloc_id();
+        let n = d.lakes.len() + 1;
+        d.lakes.push(astraeus_core::water::Lake::new(id, format!("Lake {n}"), [p.x, p.z], surface));
+    });
+    app.notify(format!("Lake filled to {surface:.2} studs (the basin overflows at {level:.2}). Adjust the surface in the Lakes list."), false);
+}
+
+/// Cut/fill heat overlay (F36, Pro): translucent quads on a grid of at most 128 × 128 cells just above the terrain,
+/// red where ground was removed and blue where it was added, opacity ∝ |change| / largest change (≥ 1 stud).
+fn cut_fill_overlay(app: &EditorApp, tris: &mut Vec<ColorVertex>) {
+    let Some(reference) = app.cut_fill_ref.as_ref().filter(|_| app.cut_fill_show) else { return };
+    let s = app.doc.spec;
+    let h = app.comp.heights();
+    if reference.len() != h.len() || app.edition().check_feature(astraeus_core::Feature::CutFill).is_err() {
+        return;
+    }
+    let (c, r) = (s.columns as usize, s.rows as usize);
+    let step = c.max(r).div_ceil(128).max(1);
+    let scale = h.iter().zip(reference).map(|(a, b)| (a - b).abs()).fold(1.0f32, f32::max);
+    let oy = s.origin[1];
+    for j in (0..r.saturating_sub(1)).step_by(step) {
+        for i in (0..c.saturating_sub(1)).step_by(step) {
+            let k = j * c + i;
+            let d = h[k] - reference[k];
+            if d.abs() < 0.05 {
+                continue;
+            }
+            let a = (d.abs() / scale).sqrt().clamp(0.15, 0.75);
+            let col = if d < 0.0 { [0.95, 0.25, 0.2, a] } else { [0.2, 0.45, 0.95, a] };
+            let (i1, j1) = ((i + step).min(c - 1), (j + step).min(r - 1));
+            let v = |i: usize, j: usize| {
+                let (x, z) = s.sample_xz(i as u32, j as u32);
+                ColorVertex { pos: [x, h[j * c + i] + oy + 0.4, z], color: col }
+            };
+            let (p00, p10, p11, p01) = (v(i, j), v(i1, j), v(i1, j1), v(i, j1));
+            tris.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
+        }
+    }
+}
+
+/// Symmetry centre (F10): the middle of the terrain footprint.
+/// shortcut: fixed at the terrain centre; add a draggable axis if users need off-centre symmetry.
+pub fn symmetry_centre(app: &EditorApp) -> [f32; 2] {
+    let s = app.doc.spec;
+    let (w, l) = s.footprint();
+    [s.origin[0] + w * 0.5, s.origin[2] + l * 0.5]
+}
+
+/// Applies the polygon being clicked (F20; Enter, or a click on the first point). Fewer than 3 points: discarded.
+pub fn finish_polygon(app: &mut EditorApp) {
+    let Some((pts, combine)) = app.polygon_select.take() else { return };
+    if pts.len() >= 3 {
+        let feather = app.selection_feather;
+        app.edit("Polygon selection", |d| d.select_polygon(&pts, feather, combine));
+    }
+}
+
+/// The marker drawn within 10 px of the pointer, nearest first.
+fn pick_marker(app: &EditorApp, at: [f32; 2]) -> Option<u64> {
+    let oy = app.doc.spec.origin[1];
+    let at = pos2(at[0], at[1]);
+    app.doc
+        .markers
+        .iter()
+        .filter_map(|m| project(app, Vec3::new(m.position[0], m.position[1] + oy, m.position[2])).map(|q| (m.id, q.distance(at))))
+        .filter(|(_, d)| *d <= 10.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+}
+
+/// Markers as coloured pins with their names (always shown; they are few and matter for gameplay).
+fn paint_markers(app: &EditorApp, painter: &egui::Painter) {
+    let oy = app.doc.spec.origin[1];
+    for m in &app.doc.markers {
+        let Some(q) = project(app, Vec3::new(m.position[0], m.position[1] + oy, m.position[2])) else { continue };
+        let [r, g, b] = m.kind.color();
+        let selected = app.selected_marker == Some(m.id);
+        if let Some(e) = m.span.as_ref().and_then(|s| project(app, Vec3::new(s.end[0], s.end[1] + oy, s.end[2]))) {
+            painter.line_segment([q, e], UiStroke::new(if selected { 5.0 } else { 3.5 }, Color32::from_rgba_unmultiplied(r, g, b, 200)));
+            painter.circle_filled(e, 3.5, Color32::from_rgb(r, g, b));
+        }
+        painter.line_segment([q, q - vec2(0.0, 14.0)], UiStroke::new(2.0, Color32::from_rgb(r, g, b)));
+        painter.circle(q - vec2(0.0, 14.0), if selected { 6.0 } else { 4.5 }, Color32::from_rgb(r, g, b), UiStroke::new(if selected { 2.0 } else { 1.0 }, if selected { Color32::WHITE } else { Color32::from_rgb(20, 20, 24) }));
+        painter.text(q + vec2(8.0, -14.0), Align2::LEFT_CENTER, &m.name, FontId::proportional(11.0), theme::text());
     }
 }
 
@@ -328,6 +736,7 @@ fn start_stroke(app: &mut EditorApp, kind: StrokeKind, p: Vec3, at: [f32; 2], no
     match Stroke::begin(&app.doc, kind, app.brush, p.x, p.z, now) {
         Ok(mut stroke) => {
             stroke.set_pressure(app.pressure);
+            stroke.set_symmetry(app.symmetry, symmetry_centre(app));
             app.op = ActiveOp::Stroke(Box::new(ActiveStroke { stroke, last_pos: Some(at), last_xz: Some((p.x, p.z)), lazy: Some((p.x, p.z)) }));
         }
         Err(e) => app.notify(e.to_string(), true),
@@ -342,11 +751,13 @@ fn moved(app: &mut EditorApp, at: Option<[f32; 2]>, now: f64) {
         Rect,
         Point(u64, usize),
         Mesh(u64, Vec3),
+        Grab,
         None,
     }
     let k = match &app.op {
         ActiveOp::Stroke(_) => K::Stroke,
-        ActiveOp::RectSelect { .. } => K::Rect,
+        ActiveOp::RectSelect { .. } | ActiveOp::Lasso { .. } | ActiveOp::PathPaint { .. } => K::Rect,
+        ActiveOp::Grab { .. } => K::Grab,
         ActiveOp::DragPoint { spline, index, .. } => K::Point(*spline, *index),
         ActiveOp::DragMesh { id, offset, .. } => K::Mesh(*id, *offset),
         ActiveOp::None => K::None,
@@ -398,10 +809,13 @@ fn moved(app: &mut EditorApp, at: Option<[f32; 2]>, now: f64) {
             }
         }
         K::Rect => {
-            if let Some(p) = pick_at(app, at)
-                && let ActiveOp::RectSelect { end, .. } = &mut app.op {
-                    *end = p;
+            if let Some(p) = pick_at(app, at) {
+                match &mut app.op {
+                    ActiveOp::RectSelect { end, .. } => *end = p,
+                    ActiveOp::Lasso { points, .. } | ActiveOp::PathPaint { points } => points.push([p.x, p.z]),
+                    _ => {}
                 }
+            }
         }
         K::Point(sid, k) => {
             if let Some(p) = pick_at(app, at) {
@@ -430,8 +844,36 @@ fn moved(app: &mut EditorApp, at: Option<[f32; 2]>, now: f64) {
                 });
             }
         }
+        K::Grab => grab_moved(app, at),
         K::None => {}
     }
+}
+
+/// Grab / lift (F18): restores the document from the drag start and applies the change for the current pointer.
+/// Drag: the cursor is tracked on the horizontal plane through the start point (not the moving surface).
+/// Ctrl (lift): screen-vertical movement raises or lowers, scaled by the brush radius (one radius per 200 px).
+fn grab_moved(app: &mut EditorApp, at: [f32; 2]) {
+    let ActiveOp::Grab { start, start_screen, before, orig, lift, layer } = &app.op else { return };
+    let (start, start_screen, lift, layer) = (*start, *start_screen, *lift, *layer);
+    let (x, y, a) = ndc(app, at);
+    let (o, d) = app.camera.ray(x, y, a);
+    let (delta, up) = if lift {
+        ([0.0, 0.0], (start_screen[1] - at[1]) / 200.0 * app.brush.radius)
+    } else if d.y.abs() > 1e-4 {
+        let t = (start.y - o.y) / d.y;
+        let p = o + d * t.max(0.0);
+        ([p.x - start.x, p.z - start.z], 0.0)
+    } else {
+        return;
+    };
+    let r = app.brush.radius;
+    let reach = r + delta[0].abs().max(delta[1].abs());
+    let rect = world_rect(&app.doc.spec, start.x - reach, start.z - reach, start.x + reach, start.z + reach);
+    let change = astraeus_core::ops::grab_change(orig, rect, [start.x, start.z], delta, up, r, app.brush.falloff);
+    let mut doc = (**before).clone();
+    let _ = doc.apply_height_change(layer, rect, &change);
+    let cur = std::mem::replace(&mut app.doc, doc);
+    app.after_change(&cur);
 }
 
 fn finish(app: &mut EditorApp) {
@@ -441,35 +883,26 @@ fn finish(app: &mut EditorApp) {
                 app.commit(&label);
             }
         }
-        ActiveOp::RectSelect { start, end, combine } => {
+        ActiveOp::RectSelect { start, end, combine, ellipse } => {
             let (x0, x1) = (start.x.min(end.x), start.x.max(end.x));
             let (z0, z1) = (start.z.min(end.z), start.z.max(end.z));
             let feather = app.selection_feather;
-            let spec = app.doc.spec;
-            let combine = if (x1 - x0) < spec.spacing && (z1 - z0) < spec.spacing && combine == MaskCombine::Replace {
-                // A click without a drag clears the selection.
-                app.run(crate::app::Command::SelectNone);
-                return;
-            } else {
-                combine
-            };
-            app.edit("Rectangle selection", |d| {
-                if !d.selection_active || combine == MaskCombine::Replace {
-                    d.selection.fill(0.0);
+            if (x1 - x0) < app.doc.spec.spacing && (z1 - z0) < app.doc.spec.spacing {
+                // A click without a drag clears the selection (Replace) or does nothing.
+                if combine == MaskCombine::Replace {
+                    app.run(crate::app::Command::SelectNone);
                 }
-                // Outside the feathered rectangle the new value is 0: Replace, Add and Subtract leave it as is.
-                let area = if combine == MaskCombine::Intersect {
-                    d.spec.full_rect()
-                } else {
-                    world_rect(&d.spec, x0 - feather, z0 - feather, x1 + feather, z1 + feather)
-                };
-                let combine = if combine == MaskCombine::Replace { MaskCombine::Union } else { combine };
-                d.selection.update_rect(area, |i, j, v| {
-                    let (x, z) = spec.sample_xz(i, j);
-                    *v = combine.apply(*v, rect_mask_value(x, z, x0, z0, x1, z1, feather));
-                });
-                d.selection_active = true;
-            });
+                return;
+            }
+            let poly = if ellipse { ellipse_polygon([x0, z0], [x1, z1]) } else { vec![[x0, z0], [x1, z0], [x1, z1], [x0, z1]] };
+            app.edit(if ellipse { "Ellipse selection" } else { "Rectangle selection" }, |d| d.select_polygon(&poly, feather, combine));
+        }
+        ActiveOp::Lasso { points, combine } => {
+            let poly = simplify_lasso(&points, app.doc.spec.spacing, 256);
+            if poly.len() >= 3 {
+                let feather = app.selection_feather;
+                app.edit("Lasso selection", |d| d.select_polygon(&poly, feather, combine));
+            }
         }
         ActiveOp::DragPoint { before, .. } => {
             if app.doc.splines != before.splines {
@@ -479,6 +912,23 @@ fn finish(app: &mut EditorApp) {
         ActiveOp::DragMesh { before, .. } => {
             if app.doc.meshes != before.meshes {
                 app.commit("Move mesh");
+            }
+        }
+        ActiveOp::Grab { before, lift, .. } => {
+            if app.doc.changed_region(&before).is_some() {
+                app.commit(if lift { "Lift" } else { "Grab" });
+            }
+        }
+        ActiveOp::PathPaint { points } => {
+            let before = app.doc.clone();
+            let (layer, pp) = (app.doc.active_layer, app.path_paint);
+            match app.doc.paint_path(layer, &app.comp, &points, pp.width, pp.softness, pp.material) {
+                Ok(true) => {
+                    app.after_change(&before);
+                    app.commit("Paint path");
+                }
+                Ok(false) => {}
+                Err(e) => app.notify(e.to_string(), true),
             }
         }
         ActiveOp::None => {}
@@ -572,7 +1022,10 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
                     app.notify(format!("Flatten target {:.3} studs", app.brush.flatten_elevation), false);
                 }
             }
-            Action::StrokeBegin { at, shift, ctrl } => begin(app, at, shift, ctrl, now),
+            // Settings-only tabs (Water, Plants, Export) have no tool: clicks there only navigate.
+            Action::StrokeBegin { at, shift, ctrl } if !app.workspace.tools().is_empty() => begin(app, at, shift, ctrl, now),
+            Action::StrokeBegin { at, .. } if app.workspace == crate::tools::Workspace::Water && app.lake_click => fill_basin_at(app, at),
+            Action::StrokeBegin { .. } => {}
             Action::StrokeMove { at } => moved(app, at, now),
             Action::StrokeEnd => finish(app),
             Action::StrokeCancel => {
@@ -589,6 +1042,7 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     // Escape without an active operation cancels the ramp or point selection.
     if pf.escape && app.op.is_none() && !modal {
+        app.polygon_select = None;
         app.ramp = RampState { width: app.ramp.width, falloff: app.ramp.falloff, ..Default::default() };
         app.selected_point = None;
         app.cancel_spline();
@@ -613,11 +1067,17 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
     let px = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
     let brush = brush_visual(app, &pf);
     let (lines, mut tris) = overlay_geometry(app);
-    let palette: Vec<[f32; 3]> = astraeus_core::Material::ALL
+    // Product shots show the terrain only: no boundary, axes or spline guide lines.
+    let lines = if app.clean_view { Vec::new() } else { lines };
+    // Roblox material colours (seasons F62, tints F66) recolour the material view, as Studio would.
+    let overrides = app.doc.roblox_settings.as_ref().map(|r| r.effective_colors());
+    let overrides = overrides.as_ref();
+    // The view shows how each material looks rendered in Roblox (not the duller colormap key).
+    let palette: Vec<[f32; 4]> = astraeus_core::Material::ALL
         .iter()
         .map(|m| {
-            let c = m.colormap_rgb();
-            [srgb(c[0]), srgb(c[1]), srgb(c[2])]
+            let c = m.display_linear(overrides.and_then(|o| o.get(m.enum_name())).copied());
+            [c[0], c[1], c[2], m.variation()]
         })
         .collect();
     let meshes: Vec<(String, Mat4, [f32; 3])> = app
@@ -633,27 +1093,112 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
     if app.view.water {
         tris.extend_from_slice(crate::water_ui::water_mesh(app));
     }
+    cut_fill_overlay(app, &mut tris);
     let water: Option<f32> = None;
     // [wave2:B] begin
     crate::vegetation_ui::prepare(app);
     // [wave2:B] end
-    let recreated = app.renderer.render(
-        &app.rs.device,
-        &app.rs.queue,
-        FrameInputs {
-            size: px,
-            camera: &app.camera,
-            field: &app.comp,
-            color_range: range,
-            brush,
-            view: astraeus_render::ViewOptions { show_selection: app.view.show_selection && app.doc.selection_active, ..app.view },
-            water_y: water,
-            lines: &lines,
-            triangles: &tris,
-            meshes: &instances,
-            palette: &palette,
-        },
-    );
+    // F119: a playing flythrough moves the camera first; a recording saves every frame.
+    if let Some(frame) = app.flythrough_tick() {
+        app.capture.shot = Some(frame);
+    }
+    let fi = FrameInputs {
+        size: px,
+        camera: &app.camera,
+        field: &app.comp,
+        color_range: range,
+        brush,
+        view: astraeus_render::ViewOptions { show_selection: app.view.show_selection && app.doc.selection_active, ..app.view },
+        water_y: water,
+        lines: &lines,
+        triangles: &tris,
+        meshes: &instances,
+        palette: &palette,
+    };
+    let recreated = app.renderer.render(&app.rs.device, &app.rs.queue, fi);
+    // F114: capture the 3D view; another background is drawn into a second render, then the normal frame again.
+    let capture = app.capture.due(app.history.state_id());
+    let mut shot = None;
+    if capture.is_some() {
+        let bg = app.capture.background.clear();
+        // Clean capture: no brush, editor masks or spline/tool lines; no ground grid over a custom background.
+        let mut cap_fi = fi;
+        cap_fi.brush = None;
+        cap_fi.lines = &[];
+        cap_fi.view = astraeus_render::ViewOptions { show_protection: false, show_selection: false, show_layer_mask: false, grid: fi.view.grid && bg.is_none(), ..fi.view };
+        if let Some(c) = bg {
+            app.renderer.clear = c;
+        }
+        app.renderer.render(&app.rs.device, &app.rs.queue, cap_fi);
+        shot = app.renderer.read_view(&app.rs.device, &app.rs.queue);
+        app.renderer.clear = astraeus_render::DEFAULT_CLEAR;
+        app.renderer.render(&app.rs.device, &app.rs.queue, fi);
+    }
+    // F140: the share file's thumbnail is a clean capture of this frame.
+    let share_path = app.share_export.take();
+    let mut share_shot = None;
+    if share_path.is_some() {
+        let mut cap_fi = fi;
+        cap_fi.brush = None;
+        cap_fi.lines = &[];
+        cap_fi.view = astraeus_render::ViewOptions { show_protection: false, show_selection: false, show_layer_mask: false, ..fi.view };
+        app.renderer.render(&app.rs.device, &app.rs.queue, cap_fi);
+        share_shot = app.renderer.read_view(&app.rs.device, &app.rs.queue);
+        app.renderer.render(&app.rs.device, &app.rs.queue, fi);
+    }
+    // F120: render the before snapshot and the current terrain for the HTML slider page (while `fi` is alive).
+    let ba_path = app.ba_export.take();
+    let mut ba_views = None;
+    if ba_path.is_some() {
+        let full = app.doc.spec.full_rect();
+        if let Some(before) = app.compare.as_ref().filter(|c| *c.spec() == app.doc.spec) {
+            let mut cap_fi = fi;
+            cap_fi.brush = None;
+            cap_fi.lines = &[];
+            cap_fi.view = astraeus_render::ViewOptions { show_protection: false, show_selection: false, show_layer_mask: false, ..fi.view };
+            app.renderer.upload_heights(&app.rs.queue, before, full);
+            app.renderer.render(&app.rs.device, &app.rs.queue, cap_fi);
+            let a = app.renderer.read_view(&app.rs.device, &app.rs.queue);
+            app.renderer.upload_heights(&app.rs.queue, &app.comp, full);
+            app.renderer.render(&app.rs.device, &app.rs.queue, cap_fi);
+            let b = app.renderer.read_view(&app.rs.device, &app.rs.queue);
+            app.renderer.render(&app.rs.device, &app.rs.queue, fi);
+            ba_views = Some((a, b));
+        }
+        app.dirty = Some(full); // restores the Roblox preview or Before view if one is on
+    }
+    if let (Some(path), Some((size, rgba))) = (capture, shot) {
+        crate::capture::save_png_async(app, path, size, rgba);
+    }
+    if let Some(path) = share_path {
+        let doc = app.doc.clone();
+        std::thread::spawn(move || {
+            let thumb = share_shot.map(|(size, px)| crate::capture::thumbnail_png(size, &px, 512)).unwrap_or_default();
+            if let Err(e) = astraeus_project::share::encode_share(&doc, &thumb).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+                eprintln!("share {}: {e}", path.display());
+            }
+        });
+        app.notify("Shared project file saved (project + thumbnail).", false);
+    }
+    if let Some(path) = ba_path {
+        match ba_views {
+            None => app.notify("Take a before snapshot first (View … › Take before snapshot).", true),
+            Some((a, b)) => {
+                if let (Some((size, a)), Some((_, b))) = (a, b) {
+                    let title = app.project_path.as_ref().and_then(|p| p.file_stem()).map_or("Terrain".to_string(), |s| s.to_string_lossy().into_owned());
+                    std::thread::spawn(move || {
+                        let r = crate::capture::encode_png(size, &a).and_then(|pa| crate::capture::encode_png(size, &b).map(|pb| (pa, pb))).and_then(|(pa, pb)| {
+                            std::fs::write(&path, crate::capture::before_after_html(&format!("{title}: before and after"), &pa, &pb, size)).map_err(|e| e.into())
+                        });
+                        if let Err(e) = r {
+                            eprintln!("before/after {}: {e}", path.display());
+                        }
+                    });
+                    app.notify("Before/after page saved.", false);
+                }
+            }
+        }
+    }
     if let Some(view) = app.renderer.output_view() {
         let mut r = app.rs.renderer.write();
         match app.texture {
@@ -666,24 +1211,42 @@ pub fn viewport_ui(app: &mut EditorApp, ui: &mut egui::Ui) {
     if let Some(id) = app.texture {
         painter.image(id, rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
+    if app.clean_view {
+        return;
+    }
     paint_control_points(app, &painter);
+    paint_markers(app, &painter);
+    paint_route(app, &painter);
+    paint_sight(app, &painter);
+    paint_profile_line(app, &painter);
+    if let Some((_, pts, _)) = &app.autofix {
+        for q in pts.iter().filter_map(|p| project(app, *p)) {
+            painter.circle_stroke(q, 5.0, UiStroke::new(2.0, theme::warn()));
+        }
+    }
     paint_gizmo(app, &painter, rect);
     paint_hud(app, &painter, rect);
+    // Bottom centre of the space between the tool strip and the settings panel.
+    let left = rect.left() + if app.settings.left_panel && !app.workspace.tools().is_empty() { 66.0 } else { 0.0 };
+    let right = rect.right() - if app.settings.right_panel { crate::panels::PROPS_WIDTH + 44.0 } else { 0.0 };
+    let at = pos2((left + right) / 2.0, rect.bottom() - theme::GAP * 2.0 - crate::panels::STATUS_HEIGHT);
+    egui::Area::new(egui::Id::unique("view_toolbar")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(at).show(&ctx, |ui| {
+        theme::floating().show(ui, |ui| crate::panels::view_toolbar(app, ui));
+    });
     if response.hovered() && app.op.is_none() {
         ctx.set_cursor_icon(match app.controller.mode() {
             Mode::Orbit | Mode::Pan => egui::CursorIcon::Grabbing,
-            _ if app.tool == ToolId::Objects => egui::CursorIcon::Default,
+            _ if app.tool == ToolId::Objects || app.workspace.tools().is_empty() => egui::CursorIcon::Default,
             _ => egui::CursorIcon::Crosshair,
         });
     }
 }
 
-fn srgb(c: u8) -> f32 {
-    let c = c as f32 / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
 
 fn brush_visual(app: &EditorApp, pf: &crate::interaction::PointerFrame) -> Option<BrushVisual> {
+    if app.workspace.tools().is_empty() {
+        return None;
+    }
     let p = app.hover?;
     let falloff = |f: Falloff| Falloff::ALL.iter().position(|x| *x == f).unwrap_or(0) as u32;
     let oy = app.doc.spec.origin[1];
@@ -701,6 +1264,9 @@ fn brush_visual(app: &EditorApp, pf: &crate::interaction::PointerFrame) -> Optio
                 DabOp::Scrape { sign } if sign > 0.0 => ([0.20, 0.55, 1.0], None),
                 DabOp::Smooth => ([0.80, 0.82, 0.86], None),
                 DabOp::Flatten { target } => ([0.25, 0.85, 0.75], Some(oy + target)),
+                DabOp::Plateau { target, sign } => (if sign < 0.0 { [0.20, 0.55, 1.0] } else { [0.25, 0.85, 0.75] }, Some(oy + target)),
+                DabOp::Sharpen => ([0.95, 0.85, 0.35], None),
+                DabOp::Erode => ([0.80, 0.60, 0.40], None),
                 DabOp::Terrace => ([0.75, 0.55, 0.95], None),
                 _ => ([0.95, 0.55, 0.12], None),
             };
@@ -709,8 +1275,7 @@ fn brush_visual(app: &EditorApp, pf: &crate::interaction::PointerFrame) -> Optio
         ToolId::Protect => (if pf.ctrl { [0.6, 0.6, 0.6] } else { [0.90, 0.25, 0.20] }, None, app.brush.radius, falloff(app.brush.falloff)),
         ToolId::SelectBrush => (if pf.ctrl { [0.6, 0.6, 0.6] } else { [0.95, 0.75, 0.30] }, None, app.brush.radius, falloff(app.brush.falloff)),
         ToolId::Material => {
-            let c = app.paint_material.colormap_rgb();
-            ([srgb(c[0]), srgb(c[1]), srgb(c[2])], None, app.brush.radius, 3)
+            (app.paint_material.display_linear(None), None, app.brush.radius, 3)
         }
         ToolId::Stamp => ([0.95, 0.55, 0.12], None, app.brush.radius, 3),
         _ => return None,
@@ -814,27 +1379,65 @@ fn overlay_geometry(app: &EditorApp) -> (Vec<ColorVertex>, Vec<ColorVertex>) {
         && let Some(a) = app.ramp.start {
             let b = app.ramp.end.or_else(|| app.hover.map(|h| [h.x, h.z, h.y - oy])).unwrap_or(a);
             let (pa, pb) = (Vec3::new(a[0], a[2] + oy, a[1]), Vec3::new(b[0], b[2] + oy, b[1]));
-            push_line(&mut lines, pa, pb, [0.95, 0.65, 0.2, 1.0]);
+            push_line(&mut lines, pa, pb, [0.55, 0.5, 1.0, 1.0]);
             let p = app.ramp.params().unwrap_or(RampParams { start: a, end: b, width: 24.0, falloff: 16.0 });
             let dir = (pb - pa).with_y(0.0).normalize_or_zero();
             let side = Vec3::new(-dir.z, 0.0, dir.x);
             for (w, al) in [(p.width * 0.5, 0.8), (p.width * 0.5 + p.falloff, 0.35)] {
                 for sgn in [-1.0, 1.0] {
-                    push_line(&mut lines, pa + side * w * sgn, pb + side * w * sgn, [0.95, 0.65, 0.2, al]);
+                    push_line(&mut lines, pa + side * w * sgn, pb + side * w * sgn, [0.55, 0.5, 1.0, al]);
                 }
             }
         }
-    // Rectangle selection preview.
-    if let ActiveOp::RectSelect { start, end, .. } = &app.op {
-        let y = start.y.max(end.y) + 1.0;
-        let c = [
-            Vec3::new(start.x, y, start.z),
-            Vec3::new(end.x, y, start.z),
-            Vec3::new(end.x, y, end.z),
-            Vec3::new(start.x, y, end.z),
-        ];
-        for k in 0..4 {
-            push_line(&mut lines, c[k], c[(k + 1) % 4], [0.95, 0.75, 0.3, 1.0]);
+    // Shape selection preview (rectangle, ellipse, lasso, polygon in progress), drawn just above the terrain.
+    let outline: Option<(Vec<[f32; 2]>, bool)> = match &app.op {
+        ActiveOp::RectSelect { start, end, ellipse, .. } => Some((
+            if *ellipse { ellipse_polygon([start.x, start.z], [end.x, end.z]) } else { vec![[start.x, start.z], [end.x, start.z], [end.x, end.z], [start.x, end.z]] },
+            true,
+        )),
+        ActiveOp::Lasso { points, .. } | ActiveOp::PathPaint { points } => Some((points.clone(), false)),
+        _ => app.polygon_select.as_ref().map(|(p, _)| {
+            let mut p = p.clone();
+            p.extend(app.hover.map(|h| [h.x, h.z]));
+            (p, false)
+        }),
+    };
+    // Symmetry axes (F10) while a brush tool is active.
+    let brush_tool = matches!(app.tool, ToolId::Sculpt(_) | ToolId::Protect | ToolId::SelectBrush | ToolId::Material);
+    if brush_tool && app.symmetry != astraeus_core::stroke::Symmetry::Off {
+        use astraeus_core::stroke::Symmetry;
+        let c = symmetry_centre(app);
+        let (w, l) = app.doc.spec.footprint();
+        let reach = w.max(l) * 0.75;
+        let dirs: Vec<f32> = match app.symmetry {
+            Symmetry::MirrorX => vec![90.0],
+            Symmetry::MirrorZ => vec![0.0],
+            Symmetry::MirrorXZ => vec![0.0, 90.0],
+            Symmetry::Radial(n) => (0..n.clamp(2, 16)).map(|k| k as f32 * 360.0 / n.clamp(2, 16) as f32).collect(),
+            Symmetry::Off => vec![],
+        };
+        let radial = matches!(app.symmetry, Symmetry::Radial(_));
+        for d in dirs {
+            let (s, co) = d.to_radians().sin_cos();
+            let a = if radial { [c[0], c[1]] } else { [c[0] - co * reach, c[1] - s * reach] };
+            let b = [c[0] + co * reach, c[1] + s * reach];
+            // Drawn in short pieces so the line follows the terrain.
+            let steps = 64;
+            let pt = |t: f32| {
+                let (x, z) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                Vec3::new(x, app.comp_height_world(x, z).unwrap_or(0.0) + 1.5, z)
+            };
+            for k in 0..steps {
+                push_line(&mut lines, pt(k as f32 / steps as f32), pt((k + 1) as f32 / steps as f32), [0.45, 0.8, 1.0, 1.0]);
+            }
+        }
+    }
+    if let Some((pts, closed)) = outline {
+        let y = |p: [f32; 2]| app.comp_height_world(p[0], p[1]).unwrap_or(0.0) + 1.0;
+        let n = pts.len();
+        for k in 0..n.saturating_sub(if closed { 0 } else { 1 }) {
+            let (a, b) = (pts[k], pts[(k + 1) % n]);
+            push_line(&mut lines, Vec3::new(a[0], y(a), a[1]), Vec3::new(b[0], y(b), b[1]), [0.95, 0.75, 0.3, 1.0]);
         }
     }
     // Stamp footprint.
@@ -882,18 +1485,18 @@ fn paint_control_points(app: &EditorApp, painter: &egui::Painter) {
                 let active = selected && Some(k) == app.selected_point;
                 let r = if active { 6.0 } else if selected { 5.0 } else { 3.5 };
                 let outside = app.diags.iter().find(|(id, _)| *id == s.id).is_some_and(|(_, d)| d.outside.contains(&k));
-                let fill = if outside { theme::WARN } else if active { theme::ACCENT } else if selected { Color32::from_rgb(235, 235, 240) } else { Color32::from_rgb(150, 155, 165) };
+                let fill = if outside { theme::warn() } else if active { theme::accent() } else if selected { Color32::from_rgb(235, 235, 240) } else { Color32::from_rgb(150, 155, 165) };
                 painter.circle(p, r, fill, UiStroke::new(1.0, Color32::from_rgb(20, 20, 24)));
                 if active {
                     for h in c.handle_in.iter().chain(c.handle_out.iter()) {
                         if let Some(q) = project(app, Vec3::new(c.x + h[0], c.y + h[1] + oy, c.z + h[2])) {
-                            painter.line_segment([p, q], UiStroke::new(1.0, theme::ACCENT));
-                            painter.circle_filled(q, 3.5, theme::ACCENT);
+                            painter.line_segment([p, q], UiStroke::new(1.0, theme::accent()));
+                            painter.circle_filled(q, 3.5, theme::accent());
                         }
                     }
                 }
                 if selected && k == 0 {
-                    painter.text(p + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &s.name, FontId::proportional(11.0), theme::TEXT);
+                    painter.text(p + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &s.name, FontId::proportional(11.0), theme::text());
                 }
             }
         }
@@ -901,7 +1504,8 @@ fn paint_control_points(app: &EditorApp, painter: &egui::Painter) {
 }
 
 fn paint_gizmo(app: &EditorApp, painter: &egui::Painter, rect: egui::Rect) {
-    let c = pos2(rect.left() + 46.0, rect.bottom() - 46.0);
+    // Above the floating status line.
+    let c = pos2(rect.left() + 46.0, rect.bottom() - 46.0 - crate::panels::STATUS_HEIGHT - theme::GAP);
     painter.circle_filled(c, 34.0, Color32::from_rgba_unmultiplied(20, 21, 24, 170));
     let (r, u, f) = (app.camera.right(), app.camera.up(), app.camera.forward());
     let mut axes = [(Vec3::X, "X", Color32::from_rgb(230, 90, 80)), (Vec3::Y, "Y", Color32::from_rgb(130, 200, 90)), (Vec3::Z, "Z", Color32::from_rgb(80, 140, 235))];
@@ -916,6 +1520,9 @@ fn paint_gizmo(app: &EditorApp, painter: &egui::Painter, rect: egui::Rect) {
     }
 }
 
+/// HUD text starts right of the floating tool strip.
+const HUD_X: f32 = 72.0;
+
 fn paint_hud(app: &EditorApp, painter: &egui::Painter, rect: egui::Rect) {
     let proj = if app.camera.ortho { "Orthographic" } else { "Perspective" };
     let view = if app.camera.pitch > 89.0f32.to_radians() {
@@ -927,27 +1534,36 @@ fn paint_hud(app: &EditorApp, painter: &egui::Painter, rect: egui::Rect) {
     } else {
         ""
     };
-    let mut line = format!("{proj}{view} · {}", app.view.color_mode.label());
+    let mut line = format!("{proj}{view}");
     if app.roblox_preview {
         line += " · Roblox preview (approx.)";
     }
-    painter.text(rect.min + vec2(12.0, 10.0), Align2::LEFT_TOP, line, FontId::proportional(12.5), theme::TEXT_DIM);
+    painter.text(rect.min + vec2(HUD_X, 70.0), Align2::LEFT_TOP, line, FontId::proportional(13.0), theme::text_dim());
     let layer = app.doc.layer(app.doc.active_layer).map_or("none".to_string(), |l| l.name.clone());
+    if app.show_before {
+        painter.text(rect.min + vec2(HUD_X, 88.0), Align2::LEFT_TOP, "Showing the BEFORE snapshot (edits still apply to the current terrain)", FontId::proportional(13.0), theme::warn());
+    }
     let target = match app.tool {
-        ToolId::Sculpt(_) | ToolId::Ramp | ToolId::Stamp => format!("Editing layer: {layer}"),
+        _ if app.workspace.tools().is_empty() => "Navigate: drag with the middle mouse button to orbit, scroll to zoom".into(),
+        ToolId::Sculpt(_) | ToolId::Grab | ToolId::Crater | ToolId::Pad | ToolId::Ramp | ToolId::Stamp | ToolId::PathPaint => format!("Editing layer: {layer}"),
         ToolId::Protect if app.mask_to_layer => format!("Painting mask of layer: {layer}"),
         ToolId::Protect => "Painting protection mask".into(),
         ToolId::SelectBrush | ToolId::SelectRect => "Editing selection".into(),
         ToolId::Spline(_) => "Editing splines (modifiers above all layers)".into(),
         ToolId::Material => format!("Painting material: {}", app.paint_material.display_name()),
+        ToolId::Biome => format!("Painting biome: {}", app.biome.label()),
         ToolId::Objects => "Editing supporting meshes".into(),
+        ToolId::Marker => format!("Placing {} markers", app.marker_kind.label().to_lowercase()),
+        ToolId::Route => "Checking a walkable route (read only)".into(),
+        ToolId::Sight => "Checking line of sight (read only)".into(),
+        ToolId::Profile => "Measuring (read only)".into(),
     };
-    painter.text(rect.min + vec2(12.0, 28.0), Align2::LEFT_TOP, target, FontId::proportional(12.0), theme::TEXT_DIM);
+    painter.text(rect.min + vec2(HUD_X, 88.0), Align2::LEFT_TOP, target, FontId::proportional(13.0), theme::text_dim());
     if !app.op.is_none() {
-        painter.text(rect.min + vec2(12.0, 46.0), Align2::LEFT_TOP, "Esc cancels", FontId::proportional(12.0), theme::ACCENT);
+        painter.text(rect.min + vec2(HUD_X, 106.0), Align2::LEFT_TOP, "Esc cancels", FontId::proportional(13.0), theme::accent());
     }
     if app.placing.is_some() {
-        painter.text(rect.center_top() + vec2(0.0, 12.0), Align2::CENTER_TOP, "Click to add points · Enter or double-click finishes · Esc cancels", FontId::proportional(13.0), theme::ACCENT);
+        painter.text(rect.center_top() + vec2(0.0, 64.0), Align2::CENTER_TOP, "Click to add points · Enter or double-click finishes · Esc cancels", FontId::proportional(14.0), theme::accent());
     }
     if app.tool == ToolId::Ramp {
         let msg = match (app.ramp.start, app.ramp.end) {
@@ -955,6 +1571,6 @@ fn paint_hud(app: &EditorApp, painter: &egui::Painter, rect: egui::Rect) {
             (Some(_), None) => "Click the ramp end",
             _ => "Enter or Apply builds the ramp · Esc clears",
         };
-        painter.text(rect.center_top() + vec2(0.0, 12.0), Align2::CENTER_TOP, msg, FontId::proportional(13.0), theme::ACCENT);
+        painter.text(rect.center_top() + vec2(0.0, 64.0), Align2::CENTER_TOP, msg, FontId::proportional(14.0), theme::accent());
     }
 }

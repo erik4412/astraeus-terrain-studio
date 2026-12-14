@@ -15,6 +15,7 @@ struct Globals {
     overlays: vec4<f32>,
     hull: vec4<f32>,
     light_dir: vec4<f32>,
+    extra: vec4<f32>, // must match terrain.wgsl / Globals in lib.rs
     palette: array<vec4<f32>, 24>,
 };
 

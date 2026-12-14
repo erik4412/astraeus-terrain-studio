@@ -140,7 +140,7 @@ fn main() {
     write("asym", abytes);
     let settings = astraeus_project::ExportSettings { min_height: 0.0, max_height: 64.0, ..astraeus_project::ExportSettings::from_data(&acomp) };
     let img = astraeus_project::export::prepare(&acomp, &am, &settings).unwrap();
-    let ctx = astraeus_project::ExportContext { terrain: aspec, water_level: None, layers: 1, splines: 0, meshes: 0 };
+    let ctx = astraeus_project::ExportContext { terrain: aspec, water_level: None, layers: 1, splines: 0, meshes: 0, edition: astraeus_core::Edition::Pro };
     astraeus_project::export::write_export(&dir.join("asym_heightmap.png"), &img, &settings, &ctx).unwrap();
     println!("asym: heightmap, colormap and instructions written");
     let g = luau::generate(&d.project_id, 1, "Fixture world", &comp, &mats, d.water_level).unwrap();

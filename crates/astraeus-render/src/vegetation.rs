@@ -353,11 +353,11 @@ mod bench {
         let field = astraeus_core::Heightfield::flat(spec, 10.0).unwrap();
         let mut r = ViewportRenderer::new(&device, &queue, &field);
         r.upload_materials(&queue, spec.full_rect(), &vec![7u8; spec.sample_count()]);
-        let palette = [[0.3f32, 0.5, 0.2]; 22];
+        let palette = [[0.3f32, 0.5, 0.2, 0.1]; 22];
         let mut cam = Camera::default();
         cam.target = glam::Vec3::new(0.0, 10.0, 0.0);
         cam.distance = 300.0;
-        let view = ViewOptions { color_mode: ColorMode::Material, wireframe: false, contour_interval: 0.0, grid: false, show_protection: false, show_selection: false, show_layer_mask: false, water: false };
+        let view = ViewOptions { color_mode: ColorMode::Material, wireframe: false, contour_interval: 0.0, grid: false, show_protection: false, show_selection: false, show_layer_mask: false, water: false, material_softness: 0.7, walk_deg: 35.0, hard_deg: 55.0, sun_azimuth: crate::DEFAULT_SUN.0, sun_elevation: crate::DEFAULT_SUN.1, reference_opacity: 0.0 };
         let mut frame = |r: &mut ViewportRenderer| {
             r.render(&device, &queue, FrameInputs { size: [1920, 1080], camera: &cam, field: &field, color_range: (0.0, 20.0), brush: None, view, water_y: None, lines: &[], triangles: &[], meshes: &[], palette: &palette });
             device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();

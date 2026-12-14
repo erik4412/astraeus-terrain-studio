@@ -15,7 +15,8 @@ use std::fmt;
 
 /// Prototype allocation guard, not an edition limit.
 /// shortcut: one contiguous raster; raise together with tiled storage.
-pub const MAX_SAMPLES_PER_AXIS: u32 = 2048;
+/// Matches Roblox's largest heightmap import (4096 × 4096 px = 16,384 × 16,384 studs at 4 studs) and the package limit.
+pub const MAX_SAMPLES_PER_AXIS: u32 = 4096;
 pub const MIN_SAMPLES_PER_AXIS: u32 = 2;
 pub const MIN_SPACING: f32 = 0.25;
 pub const MAX_SPACING: f32 = 64.0;
@@ -322,7 +323,8 @@ mod tests {
         assert!(TerrainSpec::from_footprint(512.0, 512.0, 0.0).is_err());
         assert!(TerrainSpec::from_footprint(512.0, 512.0, f32::INFINITY).is_err());
         assert!(TerrainSpec::from_footprint(4.0, 512.0, 4.0).is_err(), "1 sample is too few");
-        assert!(TerrainSpec::from_footprint(4.0 * 4096.0, 512.0, 4.0).is_err(), "excessive allocation");
+        assert!(TerrainSpec::from_footprint(4.0 * 4096.0, 4.0 * 4096.0, 4.0).is_ok(), "Roblox-size terrain (16,384 studs)");
+        assert!(TerrainSpec::from_footprint(4.0 * 4097.0, 512.0, 4.0).is_err(), "excessive allocation");
     }
 
     #[test]

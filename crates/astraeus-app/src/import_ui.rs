@@ -41,13 +41,8 @@ impl ImportMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerContent {
-    /// Layer delta = imported heights (added on top of the terrain).
-    Add,
-    /// Layer delta = imported − current terrain, so the result equals the import where the layer applies.
-    SetTerrain,
-}
+/// How the imported heights become the layer (F38 adds Pro blend modes).
+pub type LayerContent = astraeus_project::import::HeightBlend;
 
 pub struct ImportDialog {
     pub mode: ImportMode,
@@ -57,6 +52,8 @@ pub struct ImportDialog {
     pub error: Option<String>,
     pub settings: Option<ImportSettings>,
     pub layer_content: LayerContent,
+    /// F38 (Pro): use the current selection as the new layer's mask.
+    pub mask_by_selection: bool,
     pub layer_name: String,
     decoding: bool,
     committing: bool,
@@ -86,6 +83,7 @@ impl ImportDialog {
             error: None,
             settings: None,
             layer_content: LayerContent::Add,
+            mask_by_selection: false,
             layer_name: format!("Import: {name}"),
             decoding: false,
             committing: false,
@@ -115,6 +113,7 @@ fn record(src: &SourceImage, path: &std::path::Path, s: &ImportSettings, target:
         target: target.into(),
         settings_json: serde_json::to_string(s).unwrap_or_default(),
         summary,
+        licence: String::new(),
     }
 }
 
@@ -184,7 +183,7 @@ impl EditorApp {
         let Some(src) = d.src.clone() else { return };
         let Some(s) = d.settings.clone() else { return };
         let summary = format!(
-            "{} {}×{} {} → {}×{} samples at {} studs; {}",
+            "{} {}×{} {} to {}×{} samples at {} studs; {}",
             src.format.label(),
             src.width,
             src.height,
@@ -195,6 +194,16 @@ impl EditorApp {
             res.report.warnings.join(" ")
         );
         let _ = settings_json;
+        let mask_by_selection = d.mask_by_selection && self.doc.selection_active;
+        let ed = self.edition();
+        let allowed = match mode {
+            ImportMode::NewProject => ed.check_size(res.heights.spec().columns, res.heights.spec().rows),
+            ImportMode::Layer => ed.check_layers(self.doc.layers.len() + 1),
+            ImportMode::ReplaceBase => Ok(()),
+        };
+        if !self.dialogs.allow(allowed) {
+            return;
+        }
         match mode {
             ImportMode::NewProject => {
                 let mut doc = Document::from_base(&res.heights);
@@ -222,14 +231,18 @@ impl EditorApp {
                 let mut new_id = 0;
                 self.edit(&format!("Import layer {name}"), |doc| {
                     let rid = doc.alloc_id();
-                    let id = doc.add_layer(&name, LayerSource::Imported { import_id: rid }, Some(active));
-                    let delta: Vec<f32> = match content {
-                        LayerContent::Add => res.heights.heights().to_vec(),
-                        LayerContent::SetTerrain => res.heights.heights().iter().zip(comp.heights()).map(|(a, b)| a - b).collect(),
+                    let Ok(id) = doc.add_user_layer(ed, &name, LayerSource::Imported { import_id: rid }, Some(active)) else { return };
+                    let delta = astraeus_project::import::blend_delta(content, res.heights.heights(), comp.heights());
+                    // F38: the selection can mask the new layer (times the no-data mask, if any).
+                    let sel = mask_by_selection.then(|| doc.selection.to_vec());
+                    let mask = match (res.mask.as_ref(), sel) {
+                        (Some(m), Some(s)) => Some(m.iter().zip(&s).map(|(a, b)| a * b).collect::<Vec<f32>>()),
+                        (Some(m), None) => Some(m.clone()),
+                        (None, s) => s,
                     };
                     let l = doc.layer_mut(id).expect("just added");
                     l.delta = TiledRaster::from_slice(spec.columns, spec.rows, &delta);
-                    l.mask = res.mask.as_ref().map(|m| TiledRaster::from_slice(spec.columns, spec.rows, m));
+                    l.mask = mask.as_ref().map(|m| TiledRaster::from_slice(spec.columns, spec.rows, m));
                     doc.imports.push(record(&src, &d.path, &s, &format!("layer {id}"), summary, rid));
                     doc.active_layer = id;
                     new_id = id;
@@ -256,15 +269,18 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
     let mut close = false;
     let mut decode = false;
     let mut commit = false;
+    let blend_locked = app.edition().check_feature(astraeus_core::Feature::HeightmapBlend).is_err();
+    let selection_active = app.doc.selection_active;
+    let mut pro_blend = false;
     let screen = ctx.content_rect();
     egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
         ui.set_width((screen.width() - 120.0).clamp(700.0, 1400.0));
         ui.horizontal(|ui| {
             ui.heading(d.mode.title());
-            ui.label(RichText::new(d.path.display().to_string()).small().color(theme::TEXT_DIM));
+            ui.label(RichText::new(d.path.display().to_string()).small().color(theme::text_dim()));
         });
         if d.mode == ImportMode::ReplaceBase {
-            ui.label(RichText::new("Replaces the stable base terrain under all layers. Undo restores it.").color(theme::WARN));
+            ui.label(RichText::new("Replaces the stable base terrain under all layers. Undo restores it.").color(theme::warn()));
         }
         // RAW parameters.
         if let Some(r) = d.raw.as_mut()
@@ -301,10 +317,10 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                 let need = r.expected_len();
                 let ok = need.is_some_and(|n| n <= len) && r.width > 0 && r.height > 0;
                 let msg = match need {
-                    Some(n) if n == len => RichText::new(format!("File is {len} bytes; layout needs exactly {n}.")).color(theme::OK),
-                    Some(n) if n < len => RichText::new(format!("File is {len} bytes; layout needs {n} ({} extra bytes ignored).", len - n)).color(theme::WARN),
-                    Some(n) => RichText::new(format!("File is {len} bytes but the layout needs {n}.")).color(theme::WARN),
-                    None => RichText::new("Dimensions overflow.").color(theme::WARN),
+                    Some(n) if n == len => RichText::new(format!("File is {len} bytes; layout needs exactly {n}.")).color(theme::ok()),
+                    Some(n) if n < len => RichText::new(format!("File is {len} bytes; layout needs {n} ({} extra bytes ignored).", len - n)).color(theme::warn()),
+                    Some(n) => RichText::new(format!("File is {len} bytes but the layout needs {n}.")).color(theme::warn()),
+                    None => RichText::new("Dimensions overflow.").color(theme::warn()),
                 };
                 ui.label(msg);
                 if ui.add_enabled(ok && !d.decoding, egui::Button::new("Decode")).clicked() {
@@ -312,7 +328,7 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                 }
             }
         if let Some(e) = &d.error {
-            ui.label(RichText::new(e).color(theme::WARN));
+            ui.label(RichText::new(e).color(theme::warn()));
         }
         if d.decoding {
             ui.horizontal(|ui| {
@@ -376,7 +392,7 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
             ui.label(RichText::new("Source").strong());
             egui::Grid::new("srcinfo").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                    ui.label(RichText::new(k).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(k).color(theme::text_dim()));
                     ui.label(v);
                     ui.end_row();
                 };
@@ -400,21 +416,21 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                 }
             });
             for n in &src.notes {
-                ui.label(RichText::new(n).small().color(if n.contains("lossy") { theme::WARN } else { theme::TEXT_DIM }));
+                ui.label(RichText::new(n).small().color(if n.contains("lossy") { theme::warn() } else { theme::text_dim() }));
             }
             if src.is_lossy() {
-                ui.label(RichText::new("JPEG is lossy: block artefacts become elevation noise. Not suitable for terrain interchange.").color(theme::WARN));
+                ui.label(RichText::new("JPEG is lossy: block artefacts become elevation noise. Not suitable for terrain interchange.").color(theme::warn()));
             }
             if let Some(t) = &d.thumb {
-                ui.label(RichText::new("As stored in the file (row 0 at top)").small().color(theme::TEXT_DIM));
+                ui.label(RichText::new("As stored in the file (row 0 at top)").small().color(theme::text_dim()));
                 let size = t.size_vec2();
                 let k = (ui.available_width() / size.x).min(220.0 / size.y);
                 let (r, _) = ui.allocate_exact_size(size * k, Sense::hover());
                 ui.painter().image(t.id(), r, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                ui.painter().text(r.left_top() + vec2(3.0, 2.0), Align2::LEFT_TOP, "(0,0)", FontId::proportional(10.0), theme::ACCENT);
+                ui.painter().text(r.left_top() + vec2(3.0, 2.0), Align2::LEFT_TOP, "(0,0)", FontId::proportional(10.0), theme::accent());
                 let (mx, mz) = import::source_origin_corner(&src, s);
                 ui.label(RichText::new(format!("Pixel (0,0) lands at the {} {} world corner.", if mz { "+Z (south)" } else { "−Z (north)" }, if mx { "+X (east)" } else { "−X (west)" })).small());
-                ui.label(RichText::new("Magenta = invalid or no-data").small().color(theme::TEXT_DIM));
+                ui.label(RichText::new("Magenta = invalid or no-data").small().color(theme::text_dim()));
             }
 
             // ---- Column 2: mapping controls ----
@@ -500,8 +516,8 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.label("Resolution");
                     ui.add_enabled_ui(!locked, |ui| {
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut s.columns).range(2..=2048).suffix(" cols"));
-                            ui.add(egui::DragValue::new(&mut s.rows).range(2..=2048).suffix(" rows"));
+                            ui.add(egui::DragValue::new(&mut s.columns).range(2..=4096).suffix(" cols"));
+                            ui.add(egui::DragValue::new(&mut s.rows).range(2..=4096).suffix(" rows"));
                         });
                     });
                     ui.end_row();
@@ -511,18 +527,18 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                             let mut w = s.columns as f32 * s.spacing;
                             let mut l = s.rows as f32 * s.spacing;
                             if ui.add(egui::DragValue::new(&mut w).speed(4.0).suffix(" studs")).changed() {
-                                s.columns = ((w / s.spacing).round() as u32).clamp(2, 2048);
+                                s.columns = ((w / s.spacing).round() as u32).clamp(2, 4096);
                             }
                             if ui.add(egui::DragValue::new(&mut l).speed(4.0).suffix(" studs")).changed() {
-                                s.rows = ((l / s.spacing).round() as u32).clamp(2, 2048);
+                                s.rows = ((l / s.spacing).round() as u32).clamp(2, 4096);
                             }
                         });
                         ui.end_row();
                         ui.label("");
                         if ui.small_button("Match source pixels").clicked() {
                             let (c, r) = s.oriented_size(&src);
-                            s.columns = c.min(2048);
-                            s.rows = r.min(2048);
+                            s.columns = c.min(4096);
+                            s.rows = r.min(4096);
                         }
                         ui.end_row();
                     }
@@ -573,8 +589,19 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                         ui.text_edit_singleline(&mut d.layer_name);
                         ui.end_row();
                         ui.label("Layer content");
-                        combo(ui, "lc", &mut d.layer_content, &[(LayerContent::Add, "Add imported heights"), (LayerContent::SetTerrain, "Set terrain to imported heights")]);
+                        let labels: Vec<(LayerContent, String)> = LayerContent::ALL.iter().map(|b| (*b, crate::theme::pro(b.label(), blend_locked && b.is_pro()))).collect();
+                        let opts: Vec<(LayerContent, &str)> = labels.iter().map(|(b, l)| (*b, l.as_str())).collect();
+                        combo(ui, "lc", &mut d.layer_content, &opts);
                         ui.end_row();
+                        ui.label("Mask");
+                        ui.add_enabled(selection_active, egui::Checkbox::new(&mut d.mask_by_selection, crate::theme::pro("Only inside the current selection", blend_locked)))
+                            .on_disabled_hover_text("Make a selection first");
+                        ui.end_row();
+                        if blend_locked && (d.layer_content.is_pro() || d.mask_by_selection) {
+                            d.layer_content = LayerContent::Add;
+                            d.mask_by_selection = false;
+                            pro_blend = true;
+                        }
                     }
                 });
             });
@@ -599,7 +626,7 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                         field: &p.heights,
                         color_range: (lo, hi.max(lo + 1.0)),
                         brush: None,
-                        view: ViewOptions { color_mode: ColorMode::Elevation, wireframe: false, contour_interval: 0.0, grid: true, show_protection: false, show_selection: false, show_layer_mask: false, water: false },
+                        view: ViewOptions { color_mode: ColorMode::Elevation, wireframe: false, contour_interval: 0.0, grid: true, show_protection: false, show_selection: false, show_layer_mask: false, water: false, material_softness: 0.7, walk_deg: 35.0, hard_deg: 55.0, sun_azimuth: astraeus_render::DEFAULT_SUN.0, sun_elevation: astraeus_render::DEFAULT_SUN.1, reference_opacity: 0.0 },
                         water_y: None,
                         lines: &[],
                         triangles: &[],
@@ -632,7 +659,7 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                 for (i, j, label) in [(0, 0, "−X −Z"), (sp.columns - 1, 0, "+X −Z"), (0, sp.rows - 1, "−X +Z"), (sp.columns - 1, sp.rows - 1, "+X +Z")] {
                     let (x, z) = sp.sample_xz(i, j);
                     if let Some(q) = proj(Vec3::new(x, p.heights.get(i, j), z)) {
-                        ui.painter().circle_filled(q, 3.0, theme::ACCENT);
+                        ui.painter().circle_filled(q, 3.0, theme::accent());
                         ui.painter().text(q + vec2(4.0, -4.0), Align2::LEFT_BOTTOM, format!("{label}  {:.1}", p.heights.get(i, j)), FontId::proportional(11.0), Color32::WHITE);
                     }
                 }
@@ -646,9 +673,9 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
             } else {
                 ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(20, 21, 24));
             }
-            ui.label(RichText::new("Drag to orbit. Corner labels show world corners and preview elevations.").small().color(theme::TEXT_DIM));
+            ui.label(RichText::new("Drag to orbit. Corner labels show world corners and preview elevations.").small().color(theme::text_dim()));
             if let Some(e) = &d.preview_error {
-                ui.label(RichText::new(e).color(theme::WARN));
+                ui.label(RichText::new(e).color(theme::warn()));
             }
             let (c, r, sp) = match d.target {
                 Some(t) => (t.columns, t.rows, t.spacing),
@@ -656,7 +683,7 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
             };
             egui::Grid::new("result").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
                 let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                    ui.label(RichText::new(k).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(k).color(theme::text_dim()));
                     ui.label(v);
                     ui.end_row();
                 };
@@ -676,14 +703,14 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
             });
             if let Some(p) = &d.preview {
                 for w in &p.report.warnings {
-                    ui.label(RichText::new(w).small().color(theme::WARN));
+                    ui.label(RichText::new(w).small().color(theme::warn()));
                 }
             }
         });
         ui.separator();
         ui.horizontal(|ui| {
             let valid = d.settings.as_ref().is_some_and(|s| s.validate(&src).is_ok()) && d.preview.is_some();
-            let b = ui.add_enabled(valid && !d.committing && !app.jobs.busy(Kind::File), egui::Button::new(d.mode.confirm()));
+            let b = ui.add_enabled(valid && !d.committing && !app.jobs.busy(Kind::File), theme::primary_button(d.mode.confirm()));
             if b.clicked() {
                 commit = true;
             }
@@ -691,9 +718,9 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
                 close = true;
             }
             if let Some(Err(e)) = d.settings.as_ref().map(|s| s.validate(&src)) {
-                ui.label(RichText::new(e).color(theme::WARN));
+                ui.label(RichText::new(e).color(theme::warn()));
             }
-            ui.label(RichText::new("Nothing changes until you confirm.").small().color(theme::TEXT_DIM));
+            ui.label(RichText::new("Nothing changes until you confirm.").small().color(theme::text_dim()));
         });
     });
     if decode {
@@ -701,6 +728,9 @@ pub fn show(app: &mut EditorApp, ctx: &egui::Context) {
     }
     if commit {
         app.spawn_import_commit(&mut d);
+    }
+    if pro_blend {
+        app.dialogs.allow(app.edition().check_feature(astraeus_core::Feature::HeightmapBlend));
     }
     if !close {
         app.import = Some(d);
@@ -724,6 +754,15 @@ impl EditorApp {
     /// What the confirm button does: runs the full import in the background; the result lands in `import_committed`.
     pub fn spawn_import_commit(&mut self, d: &mut ImportDialog) {
         let (Some(src), Some(s)) = (d.src.clone(), d.settings.clone()) else { return };
+        let ed = self.edition();
+        let allowed = match d.mode {
+            ImportMode::NewProject => ed.check_size(s.columns, s.rows),
+            ImportMode::Layer => ed.check_layers(self.doc.layers.len() + 1),
+            ImportMode::ReplaceBase => Ok(()),
+        };
+        if !self.dialogs.allow(allowed) {
+            return;
+        }
         d.committing = true;
         let (mode, target, content, name) = (d.mode, d.target, d.layer_content, d.layer_name.clone());
         let ctx = self.ctx.clone();

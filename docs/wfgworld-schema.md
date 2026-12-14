@@ -123,7 +123,13 @@ spline materials on top.
   `[X0 + 4c, X0 + 4c + 4) × [Z0 + 4r, Z0 + 4r + 4)` with `X0 = origin.x`,
   `Z0 = origin.z`, and sample the heightfield bilinearly (§2.1) at the voxel column
   centre. With 4-stud spacing, column centre = sample centre, so there is no
-  half-cell shift. Vertical occupancy is `clamp((surface − voxelBottom)/4, 0, 1)`.
+  half-cell shift. Solid occupancy is measured from the voxel **centre**, because
+  Roblox's mesher puts a solid voxel's surface at `centre + 4·occupancy` toward an
+  empty neighbour (measured 2026-11-26; `Terrain:FillBlock` behaves the same). The
+  old `clamp((surface − voxelBottom)/4, 0, 1)` rendered every surface 2 studs high.
+  Importers use the least-squares fit of the voxel's vertical crossing and its
+  horizontal crossings toward lower neighbour columns (WorldForger
+  `AstraeusWater.solidOccupancy`). Liquid occupancy stays `clamp((W − voxelBottom)/4, 0, 1)`.
 - **Global voxel grid:** Roblox voxels sit on a global grid at multiples of 4 studs.
   Importers snap the import region to that grid, then sample the heightfield
   bilinearly at each voxel column centre. The import is sample-exact, with no
@@ -221,6 +227,10 @@ the Studio importer, read back the applied selection region, and record the shif
   - *Clarification (Terrain Studio writer):* a spline is also bumped when its 1.2 polyline differs
     from what a 1.1 reader draws from the same points (e.g. `tangent = "manual"` with both
     handles next to an automatic point, which 1.1 draws as Catmull-Rom). Readers are unaffected.
+  - *Addendum (F80, 2026-11-27):* road and path banking, `settings.bank_pct` (§5.5a). A
+    banked road or path is written at `path.road` 4 / `path.trail` 3 whatever else it uses,
+    so readers without banking (WorldForger 1.20, Terrain Studio before F80) preserve it
+    instead of drawing it flat. The manifest schema stays 1.2; nothing else changes.
   - *Clarification:* `tangent` is written for every 1.2 point; points that are still 1.1 data
     (from older projects or packages) are written **without** `tangent`, because "absent" is
     the legacy rule of §5.1 and writing `"auto"` would change their geometry.
@@ -248,8 +258,8 @@ the Studio importer, read back the applied selection region, and record the shif
 
 | Spline type | Component type | Version (1.1-compatible / with 1.2 geometry) |
 |---|---|---|
-| road | `path.road` | 2 / 3 |
-| path | `path.trail` | 1 / 2 |
+| road | `path.road` | 2 / 3 (4 when banked, §5.5a) |
+| path | `path.trail` | 1 / 2 (3 when banked, §5.5a) |
 | river | `water.river` | 2 / 3 |
 | **stream** | **`water.stream`** | **1** (new in 1.2) |
 | ridge | `terrain.ridge` | 1 / 2 |
@@ -293,7 +303,7 @@ Component envelope fields: `id` = `"spline:" + uuid`, `type`, `version`,
   "material": "Asphalt or null (Roblox Enum.Material name)",
   "edge_material": "★ Ground or null: shoulder (road/path) or bank (river/stream) material",
   "seed": 0,
-  "settings": { "max_grade_pct": 12, "min_radius": 40, "mode": "raise|lower|flatten" },
+  "settings": { "max_grade_pct": 12, "min_radius": 40, "mode": "raise|lower|flatten", "bank_pct": 0 },
   "ownership": { "owner": "package|local", "project_id": "32 hex or \"local\"", "source_revision": 3 },
   "metadata": {}
 }
@@ -422,6 +432,32 @@ projection, `t = clamp(((p − a)·(b − a))/|b − a|², 0, 1)`; the first seg
 strictly smaller distance wins ties). Its y, width, depth and height are interpolated
 along that segment, and the effect is applied once per spline.
 
+### 5.5a Banking (road and path, addendum F80)
+
+`settings.bank_pct` (number, 0–30, absent or 0 = off) tilts the road surface on curves,
+outer edge up. It applies only to `road` and `path` (not `custom` in flatten mode) and
+only when `settings.min_radius > 0`.
+
+1. **Slope per polyline sample** (§5.2 polyline, 0-based index k, n samples): for
+   4 ≤ k < n − 4 take A = sample k−4, B = sample k, C = sample k+4 (x, z only) and
+   `area2 = (B.x − A.x)(C.z − A.z) − (B.z − A.z)(C.x − A.x)`. If `|area2| < 1e-6` the
+   slope is 0; otherwise `κ = 2·area2 / (|AB|·|BC|·|CA|)` (signed curvature, positive =
+   turning left) and `slope_k = sign(κ) · bank_pct/100 · min(1, min_radius·|κ|)`.
+   Samples within 4 of either end have slope 0. So bends at or tighter than
+   `min_radius` get the full cross-slope and gentler bends proportionally less.
+2. **Lateral offset:** with the §5.5 nearest segment a→b and projection t, the slope is
+   `slope_a + (slope_b − slope_a)·t` and the signed offset is `l = +d` if
+   `(b.x − a.x)(p.z − a.z) − (b.z − a.z)(p.x − a.x) > 0` (sample on the left, the §4
+   +normal side), `−d` if < 0, else 0.
+3. **Effect:** the road/path formula uses `y' = y − slope · clamp(l, −(hw + e), hw + e)`
+   in place of y: the surface tilts across the full-strength zone (inside of the bend
+   lower) and stays level beyond it into the falloff. Materials are unchanged.
+
+Terrain bake geometry keeps the 1e-3 stud tolerance (§5.4). Golden check: a
+counter-clockwise arc of radius 60 through 7 points at 30° steps (y 10, width 16,
+falloff 8, min_radius 100, bank 10 %) has slope 0.1 on every sample from k = 10 to
+n − 11; terrain at 6 studs inside the apex is ≈ 0.6 studs below the profile.
+
 ### 5.6 Edge rules (architect decisions)
 
 - A closed curve needs at least 3 points; with fewer it is treated as open.
@@ -444,6 +480,7 @@ along that segment, and the effect is applied once per spline.
 | Grade | \|Δy\|/run·100 above `settings.max_grade_pct` (roads and paths; default 12) |
 | River uphill | Δy > 0.001 between successive samples (rivers and streams) |
 | Tight bend | Circumradius of samples k−4, k, k+4 below `settings.min_radius` (default 40) |
+| Banking | `settings.bank_pct` outside 0–30 makes the spline invalid (§5.5a) |
 | Self-intersection | Non-adjacent polyline segments cross in XZ |
 | Outside terrain | A control point lies outside the footprint |
 | Voxel budget | Affected voxel columns × vertical layers above 64 M |

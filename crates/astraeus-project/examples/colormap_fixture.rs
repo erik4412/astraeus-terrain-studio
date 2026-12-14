@@ -33,7 +33,7 @@ fn main() {
     doc.resolve_materials(&comp, spec.full_rect(), &mut mats);
     let s = ExportSettings { min_height: 0.0, max_height: 40.0, resolution: Resolution::RobloxFourStuds, colormap: true };
     let img = export::prepare(&comp, &mats, &s).unwrap();
-    let ctx = ExportContext { terrain: spec, water_level: None, layers: 1, splines: 0, meshes: 0 };
+    let ctx = ExportContext { terrain: spec, water_level: None, layers: 1, splines: 0, meshes: 0, edition: astraeus_core::Edition::Pro };
     let r = export::write_export(std::path::Path::new(&out), &img, &s, &ctx).unwrap();
     println!("{} x {} px; materials {:?}", r.width_px, r.height_px, r.materials);
 }

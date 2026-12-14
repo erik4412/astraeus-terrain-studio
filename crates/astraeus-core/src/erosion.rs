@@ -219,12 +219,16 @@ pub fn hydraulic(
                         continue;
                     }
                     let c = cj as usize * cols + ci as usize;
-                    let take = amount * w * weight[c];
+                    // Never below where the water goes next: heights here have no floor, so without this
+                    // limit every hollow deepened without bound (−6900 studs on 260-stud hills).
+                    let take = (amount * w * weight[c]).min((h[c] - nh).max(0.0));
                     h[c] -= take;
                     sediment += take;
                 }
             }
-            speed = (speed * speed + dh.abs()).max(0.0).sqrt();
+            // Downhill gains speed, uphill loses it (Beyer 2015). With |dh| a droplet trapped in a hollow sped up
+            // on every bounce and dug the hollow deeper without bound.
+            speed = (speed * speed - dh).max(0.0).sqrt();
             water *= 1.0 - p.evaporation;
             x = nx;
             y = ny;
@@ -294,5 +298,22 @@ mod tests {
         assert_ne!(a, cone(n), "erosion changed the terrain");
         assert!(a.iter().all(|v| v.is_finite()));
         assert!(!run(true).1, "cancel stops the run");
+    }
+
+    #[test]
+    fn hydraulic_never_digs_runaway_pits() {
+        // A droplet trapped in a hollow used to gain speed both ways and deepen it without bound (−6900 studs on 260-stud hills).
+        let (n, s) = (256usize, 4.0f32);
+        let np = crate::noise::NoiseParams { seed: 11, feature_size: 1100.0, amplitude: 260.0, octaves: 7, persistence: 0.48, ..Default::default() };
+        let orig: Vec<f32> = (0..n * n).map(|k| np.amplitude * np.sample((k % n) as f32 * s, (k / n) as f32 * s)).collect();
+        let (lo, hi) = orig.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        let mut h = orig.clone();
+        let (v, c) = (AtomicU32::new(0), AtomicBool::new(false));
+        let p = HydraulicParams { droplets: 120_000, ..Default::default() };
+        hydraulic(&mut h, n, n, s, &p, &vec![1.0; n * n], &Progress { value: &v, cancel: &c }).ok().unwrap();
+        let deepest = orig.iter().zip(&h).map(|(a, b)| a - b).fold(0.0f32, f32::max);
+        assert!(h.iter().all(|v| v.is_finite()));
+        assert!(deepest < 0.25 * (hi - lo), "deepest cut {deepest} studs on a {lo}..{hi} terrain");
+        assert!(deepest > 0.1, "erosion did something");
     }
 }

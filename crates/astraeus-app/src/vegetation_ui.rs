@@ -321,11 +321,12 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.label(
         RichText::new("Layers store rules and seeds; WorldForger generates the same placements. Native Roblox grass grows only where the terrain material is Grass (global Terrain.Decoration); use material rules for it. Mesh grass is a clump layer.")
             .small()
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
     );
     tier_and_stats(app, ui);
     ui.separator();
     layer_list(app, ui);
+    clearings(app, ui);
     if let Some(i) = app.veg.selected.as_ref().and_then(|u| app.doc.vegetation.iter().position(|l| &l.uuid == u)) {
         ui.separator();
         layer_editor(app, ui, i);
@@ -334,6 +335,24 @@ pub fn panel(app: &mut EditorApp, ui: &mut egui::Ui) {
     masks(app, ui);
     ui.separator();
     preview_options(app, ui);
+}
+
+/// Automatic clearings (F101, Pro).
+fn clearings(app: &mut EditorApp, ui: &mut egui::Ui) {
+    let check = app.edition().check_feature(astraeus_core::Feature::AutoClearings);
+    let id = egui::Id::unique("auto_clearing_margin");
+    let mut margin = ui.ctx().data(|d| d.get_temp::<f64>(id)).unwrap_or(4.0);
+    ui.horizontal(|ui| {
+        let b = ui.add_enabled(!app.doc.vegetation.is_empty(), egui::Button::new(theme::pro("Automatic clearings", check.is_err())));
+        if b.on_hover_text("Every plant layer keeps this distance from road and path edges and skips building pads and painted paths (Shape › Building pad, Roads › Path painter). Undoable.").clicked() && app.dialogs.allow(check) {
+            let mut n = 0;
+            app.edit("Automatic clearings", |d| n = d.auto_clearings(margin));
+            app.notify(format!("Clearings set on {n} plant layer(s)."), false);
+        }
+        ui.label("margin");
+        ui.add(egui::DragValue::new(&mut margin).range(0.0..=256.0).speed(0.25).suffix(" studs"));
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(id, margin));
 }
 
 fn tier_and_stats(app: &mut EditorApp, ui: &mut egui::Ui) {
@@ -356,10 +375,10 @@ fn tier_and_stats(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     let busy = app.veg.worker.is_some();
     let t = &app.veg.totals;
-    egui::Grid::new("veg_totals").num_columns(2).spacing([8.0, 2.0]).show(ui, |ui| {
+    egui::Grid::new("veg_totals").num_columns(2).min_col_width(theme::LABEL_W).spacing([8.0, 2.0]).show(ui, |ui| {
         let row = |ui: &mut egui::Ui, k: &str, v: String| {
-            ui.label(RichText::new(k).color(theme::TEXT_DIM));
-            ui.label(v);
+            ui.label(RichText::new(k).color(theme::text_dim()));
+            ui.add(egui::Label::new(v).wrap());
             ui.end_row();
         };
         row(ui, "Placements", format!("{} ({} clump, {} hero){}", t.placements, t.clumps, t.heroes, if busy { " · updating…" } else { "" }));
@@ -372,19 +391,19 @@ fn tier_and_stats(app: &mut EditorApp, ui: &mut egui::Ui) {
     });
     if !t.dense.is_empty() {
         let list: Vec<String> = t.dense.iter().take(5).map(|(c, n)| format!("{c} ({n})")).collect();
-        ui.label(RichText::new(format!("{} cell(s) above {} instances: {}", t.dense.len(), app.veg.cell_warn, list.join(", "))).color(theme::WARN));
+        ui.label(RichText::new(format!("{} cell(s) above {} instances: {}", t.dense.len(), app.veg.cell_warn, list.join(", "))).color(theme::warn()));
     }
     let budget: u64 = app.doc.vegetation.iter().map(|l| l.budget as u64).sum();
     if budget > MAX_BUDGET_PACKAGE {
-        ui.label(RichText::new(format!("Budgets sum to {budget}; the package limit is {MAX_BUDGET_PACKAGE}.")).color(theme::WARN));
+        ui.label(RichText::new(format!("Budgets sum to {budget}; the package limit is {MAX_BUDGET_PACKAGE}.")).color(theme::warn()));
     }
     for w in export_warnings(&app.doc) {
-        ui.label(RichText::new(w).small().color(theme::WARN));
+        ui.label(RichText::new(w).small().color(theme::warn()));
     }
 }
 
 fn layer_list(app: &mut EditorApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("Add layer").clicked() {
             let l = VegetationLayer::new("Vegetation", app.doc.vegetation.len() as u32 + 1);
             app.veg.selected = Some(l.uuid.clone());
@@ -393,6 +412,25 @@ fn layer_list(app: &mut EditorApp, ui: &mut egui::Ui) {
         egui::ComboBox::from_id_salt("veg_preset").selected_text(app.veg.preset.label()).show_ui(ui, |ui| {
             for s in Scene::ALL {
                 ui.selectable_value(&mut app.veg.preset, s, s.label());
+            }
+        });
+        // F102 (Pro): shareable prop sets.
+        let check = app.edition().check_feature(astraeus_core::Feature::PropSets);
+        ui.menu_button(theme::pro("Prop sets", check.is_err()), |ui| {
+            if ui.button("Load prop set…").on_hover_text("Adds the layers of an .astprops file (checked; undoable)").clicked() && app.dialogs.allow(check) {
+                app.spawn_prop_set_file(None);
+                ui.close();
+            }
+            let sel: Vec<_> = app.veg.selected.as_ref().and_then(|u| app.doc.vegetation.iter().find(|l| &l.uuid == u)).cloned().into_iter().collect();
+            if ui.add_enabled(!sel.is_empty(), egui::Button::new("Save selected layer…")).clicked() && app.dialogs.allow(check) {
+                let name = sel[0].name.clone();
+                app.spawn_prop_set_file(Some(astraeus_core::vegetation::PropSet::new(&name, sel)));
+                ui.close();
+            }
+            let all: Vec<_> = app.doc.vegetation.iter().take(astraeus_core::vegetation::MAX_PROP_SET_LAYERS).cloned().collect();
+            if ui.add_enabled(!all.is_empty(), egui::Button::new("Save all layers…")).on_hover_text("Up to 16 layers").clicked() && app.dialogs.allow(check) {
+                app.spawn_prop_set_file(Some(astraeus_core::vegetation::PropSet::new("Prop set", all)));
+                ui.close();
             }
         });
         if ui.button("Add preset").on_hover_text("Adds the layers of this QA scene; masks it needs are created empty").clicked() {
@@ -419,12 +457,12 @@ fn layer_list(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
             let sel = app.veg.selected.as_ref() == Some(&l.uuid);
             let valid = l.validate().is_ok();
-            let name = RichText::new(format!("{} · {}", l.name, l.placement.method.label())).color(if valid { theme::TEXT } else { theme::WARN });
+            let name = RichText::new(format!("{} · {}", l.name, l.placement.method.label())).color(if valid { theme::text() } else { theme::warn() });
             if ui.selectable_label(sel, name).clicked() {
                 app.veg.selected = Some(l.uuid.clone());
             }
             if let Some(s) = st {
-                ui.label(RichText::new(format!("{}{}", s.current, if s.budget_hit { " (budget)" } else { "" })).small().color(theme::TEXT_DIM));
+                ui.label(RichText::new(format!("{}{}", s.current, if s.budget_hit { " (budget)" } else { "" })).small().color(theme::text_dim()));
             }
             let mut vis = !app.veg.hidden.contains(&l.uuid);
             if ui.checkbox(&mut vis, "show").on_hover_text("Preview only").changed() {
@@ -456,15 +494,15 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
         }
     });
     if let Err(e) = l.validate() {
-        ui.label(RichText::new(format!("Not exportable: {e}")).color(theme::WARN));
+        ui.label(RichText::new(format!("Not exportable: {e}")).color(theme::warn()));
     }
     if let Some(s) = app.veg.stats.get(i) {
-        ui.label(RichText::new(format!("LOW {} · MEDIUM {} · HIGH {} · eligible {} · before budget {} / budget {}", s.per_tier[0], s.per_tier[1], s.per_tier[2], s.eligible, s.before_budget, l.budget)).small().color(theme::TEXT_DIM));
+        ui.label(RichText::new(format!("LOW {} · MEDIUM {} · HIGH {} · eligible {} · before budget {} / budget {}", s.per_tier[0], s.per_tier[1], s.per_tier[2], s.eligible, s.before_budget, l.budget)).small().color(theme::text_dim()));
         for w in &s.warnings {
-            ui.label(RichText::new(w).small().color(theme::WARN));
+            ui.label(RichText::new(w).small().color(theme::warn()));
         }
     }
-    egui::Grid::new("veg_layer").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+    egui::Grid::new("veg_layer").num_columns(2).min_col_width(theme::LABEL_W).spacing([8.0, 4.0]).show(ui, |ui| {
         ui.label("Name");
         ch |= ui.text_edit_singleline(&mut l.name).changed();
         ui.end_row();
@@ -505,13 +543,13 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
     let p = &mut l.placement;
     match p.method {
         Method::Clusters => {
-            egui::Grid::new("veg_clusters").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("veg_clusters").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
                 ch |= drag(ui, "Cluster radius", &mut p.clusters.radius, 1.0, 32.0, 0.1);
                 ch |= drag(ui, "Plants per cluster", &mut p.clusters.size, 1.0, 64.0, 0.1);
             });
         }
         Method::Patches => {
-            egui::Grid::new("veg_patches").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("veg_patches").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
                 ch |= drag(ui, "Patch size", &mut p.patches.size, 8.0, 1024.0, 1.0);
                 ch |= drag(ui, "Coverage", &mut p.patches.coverage, 0.0, 1.0, 0.01);
                 ch |= drag(ui, "Softness (falloff)", &mut p.patches.softness, 0.0, 1.0, 0.01);
@@ -535,7 +573,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
                     }
                 });
             }
-            egui::Grid::new("veg_along").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("veg_along").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
                 ch |= pair(ui, "Offset from edge", &mut a.offset, 0.0, 64.0, 0.1);
                 ui.label("Sides");
                 egui::ComboBox::from_id_salt("veg_sides").selected_text(format!("{:?}", a.sides)).show_ui(ui, |ui| {
@@ -550,17 +588,17 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
             });
         }
         Method::Shoreline => {
-            egui::Grid::new("veg_shore").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("veg_shore").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
                 ch |= drag(ui, "Shore band", &mut p.shoreline.band, 0.0, 256.0, 0.1);
                 ch |= drag(ui, "Max above water", &mut p.shoreline.max_above, 0.0, 256.0, 0.1);
             });
         }
         Method::Manual => {
-            ui.label(RichText::new("Only manual instances are generated.").small().color(theme::TEXT_DIM));
+            ui.label(RichText::new("Only manual instances are generated.").small().color(theme::text_dim()));
         }
         _ => {}
     }
-    egui::CollapsingHeader::new(format!("Species ({})", l.species.len())).id_salt("veg_species").default_open(true).show(ui, |ui| {
+    theme::collapsing(format!("Species ({})", l.species.len())).id_salt("veg_species").default_open(true).show(ui, |ui| {
         let mut del = None;
         for (k, s) in l.species.iter_mut().enumerate() {
             ui.push_id(k, |ui| {
@@ -582,7 +620,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
                             }
                         }
                     });
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("✖").on_hover_text("Delete").clicked() {
                         del = Some(k);
                     }
                 });
@@ -600,7 +638,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
                         ui.label(label);
                         let mut t = id.clone().unwrap_or_default();
                         let ok = t.is_empty() || valid_asset_id(&t);
-                        if ui.add(egui::TextEdit::singleline(&mut t).desired_width(100.0).text_color(if ok { theme::TEXT } else { theme::WARN })).changed() {
+                        if ui.add(egui::TextEdit::singleline(&mut t).desired_width(100.0).text_color(if ok { theme::text() } else { theme::warn() })).changed() {
                             *id = (!t.is_empty()).then_some(t);
                             ch = true;
                         }
@@ -643,8 +681,8 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
             }
         });
     });
-    egui::CollapsingHeader::new("Transform and colour").id_salt("veg_tf").show(ui, |ui| {
-        egui::Grid::new("veg_tf_g").num_columns(2).show(ui, |ui| {
+    theme::collapsing("Transform and colour").id_salt("veg_tf").show(ui, |ui| {
+        egui::Grid::new("veg_tf_g").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
             ch |= pair(ui, "Yaw °", &mut l.transform.yaw, 0.0, 360.0, 1.0);
             ch |= pair(ui, "Lean °", &mut l.transform.lean_deg, 0.0, 45.0, 0.2);
             ch |= drag(ui, "Sink", &mut l.transform.sink, 0.0, 4.0, 0.01);
@@ -661,7 +699,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
             ui.end_row();
         });
     });
-    egui::CollapsingHeader::new("Rules").id_salt("veg_rules").show(ui, |ui| {
+    theme::collapsing("Rules").id_salt("veg_rules").show(ui, |ui| {
         let r = &mut l.rules;
         ch |= bound(ui, "Min elevation", &mut r.elevation[0], 0.0, 0.5, " studs");
         ch |= bound(ui, "Max elevation", &mut r.elevation[1], 100.0, 0.5, " studs");
@@ -669,7 +707,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
         ch |= bound(ui, "Max slope", &mut r.slope_deg[1], 35.0, 0.2, "°");
         ch |= ui.checkbox(&mut r.underwater, "Allow underwater").changed();
         for (label, list) in [("Allowed materials (none = any)", &mut r.materials.allow), ("Denied materials", &mut r.materials.deny)] {
-            egui::CollapsingHeader::new(format!("{label}: {}", if list.is_empty() { "-".into() } else { list.join(", ") })).id_salt(label).show(ui, |ui| {
+            theme::collapsing(format!("{label}: {}", if list.is_empty() { "-".into() } else { list.join(", ") })).id_salt(label).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for m in Material::ALL {
                         let n = m.enum_name();
@@ -694,7 +732,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
                     ui.label(format!("{label} {}", m.payload));
                     ui.label("≥");
                     ch |= ui.add(egui::DragValue::new(&mut m.threshold).range(0.0..=1.0).speed(0.01)).changed();
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("✖").on_hover_text("Delete").clicked() {
                         del = Some(k);
                     }
                 });
@@ -751,7 +789,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
                         ch = true;
                         discrete = true;
                     }
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("✖").on_hover_text("Delete").clicked() {
                         del = Some(k);
                     }
                 });
@@ -781,7 +819,7 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
             ui.horizontal(|ui| {
                 ui.label(name);
                 ch |= ui.add(egui::DragValue::new(&mut a.distance).range(0.0..=32.0).speed(0.05).suffix(" studs")).changed();
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("✖").on_hover_text("Delete").clicked() {
                     del = Some(k);
                 }
             });
@@ -803,14 +841,14 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
             }
         });
     });
-    egui::CollapsingHeader::new("Tiers, cells and manual instances").id_salt("veg_tiers").show(ui, |ui| {
-        egui::Grid::new("veg_tier_g").num_columns(2).show(ui, |ui| {
+    theme::collapsing("Tiers, cells and manual instances").id_salt("veg_tiers").show(ui, |ui| {
+        egui::Grid::new("veg_tier_g").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
             ch |= drag(ui, "LOW factor", &mut l.tiers.low, 0.0, 1.0, 0.01);
             ch |= drag(ui, "MEDIUM factor", &mut l.tiers.medium, 0.0, 1.0, 0.01);
             ch |= drag(ui, "HIGH factor", &mut l.tiers.high, 0.0, 1.0, 0.01);
         });
         if l.tiers.low > l.tiers.medium || l.tiers.medium > l.tiers.high {
-            ui.label(RichText::new("Lower tiers are subsets of higher ones only when LOW ≤ MEDIUM ≤ HIGH.").small().color(theme::WARN));
+            ui.label(RichText::new("Lower tiers are subsets of higher ones only when LOW ≤ MEDIUM ≤ HIGH.").small().color(theme::warn()));
         }
         let o = app.doc.spec.origin;
         let (tx, tz) = (app.camera.target.x as f64, app.camera.target.z as f64);
@@ -865,8 +903,8 @@ fn layer_editor(app: &mut EditorApp, ui: &mut egui::Ui, i: usize) {
 }
 
 fn masks(app: &mut EditorApp, ui: &mut egui::Ui) {
-    ui.label(RichText::new("Masks").strong());
-    ui.label(RichText::new("Paint with the Select brush or rectangle, then copy the selection into a mask. Mask → selection loads a mask for editing.").small().color(theme::TEXT_DIM));
+    theme::section_label(ui, "Masks");
+    ui.label(RichText::new("Paint with the Select brush or rectangle, then copy the selection into a mask. Mask to selection loads a mask for editing.").small().color(theme::text_dim()));
     let ids: Vec<String> = app.doc.veg_masks.keys().cloned().collect();
     let mut del = None;
     for id in &ids {
@@ -877,8 +915,8 @@ fn masks(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.renderer.vegetation.opts.mask = true;
             }
             let users = app.doc.vegetation.iter().filter(|l| l.mask_refs().contains(id)).count();
-            ui.label(RichText::new(format!("{users} layer(s)")).small().color(theme::TEXT_DIM));
-            if ui.small_button("✕").on_hover_text("Delete mask").clicked() {
+            ui.label(RichText::new(format!("{users} layer(s)")).small().color(theme::text_dim()));
+            if ui.small_button("✖").on_hover_text("Delete mask").clicked() {
                 del = Some(id.clone());
             }
         });
@@ -912,7 +950,7 @@ fn masks(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         });
         let active = app.doc.selection_active;
-        if ui.add_enabled(active, egui::Button::new("Selection → mask")).on_disabled_hover_text("Make a selection first").clicked() {
+        if ui.add_enabled(active, egui::Button::new("Selection to mask")).on_disabled_hover_text("Make a selection first").clicked() {
             let comb = app.veg.combine;
             app.edit("Selection to vegetation mask", |d| {
                 let sel = d.selection.clone();
@@ -922,7 +960,7 @@ fn masks(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             });
         }
-        if ui.button("Mask → selection").clicked() {
+        if ui.button("Mask to selection").clicked() {
             app.edit("Vegetation mask to selection", |d| {
                 let m = d.veg_masks[&id].clone();
                 let full = d.spec.full_rect();
@@ -942,7 +980,7 @@ fn masks(app: &mut EditorApp, ui: &mut egui::Ui) {
 
 fn preview_options(app: &mut EditorApp, ui: &mut egui::Ui) {
     let o = &mut app.renderer.vegetation.opts;
-    ui.label(RichText::new("Preview").strong());
+    theme::section_label(ui, "Preview");
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut o.instances, "Proxies");
         ui.checkbox(&mut o.heat, "Density heatmap");
@@ -959,7 +997,7 @@ fn preview_options(app: &mut EditorApp, ui: &mut egui::Ui) {
             ui.add(egui::DragValue::new(h).range(0.3..=3.0).speed(0.02).suffix(" studs"));
         });
     }
-    egui::Grid::new("veg_lod").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("veg_lod").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
         ui.label("Near (all clumps)");
         ui.add(egui::DragValue::new(&mut o.near).range(10.0..=5000.0).speed(2.0).suffix(" studs"));
         ui.end_row();
@@ -975,7 +1013,7 @@ fn preview_options(app: &mut EditorApp, ui: &mut egui::Ui) {
     });
     let st = &mut app.veg;
     let mut redo = false;
-    egui::Grid::new("veg_est").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("veg_est").num_columns(2).min_col_width(theme::LABEL_W).show(ui, |ui| {
         ui.label("Triangles per clump / hero");
         ui.horizontal(|ui| {
             redo |= ui.add(egui::DragValue::new(&mut st.clump_tris).range(2..=100_000)).changed();

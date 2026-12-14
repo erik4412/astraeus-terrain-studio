@@ -10,13 +10,15 @@ struct Globals {
     overlays: vec4<f32>,        // protection, selection, layer mask, water level visible
     hull: vec4<f32>,            // sample-centre hull: min x, min z, max x, max z
     light_dir: vec4<f32>,       // xyz, water world y
+    extra: vec4<f32>,           // material blend softness (F64), unused, unused, unused
     palette: array<vec4<f32>, 24>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var heights: texture_2d<f32>;
 @group(0) @binding(2) var materials: texture_2d<u32>;
-@group(0) @binding(3) var masks: texture_2d<f32>;   // r = protection, g = selection, b = layer mask
+@group(0) @binding(3) var masks: texture_2d<f32>;
+@group(0) @binding(4) var reference: texture_2d<f32>; // F125 reference image, one texel per sample (alpha = coverage)   // r = protection, g = selection, b = layer mask
 
 fn h_at(i: i32, j: i32) -> f32 {
     let c = clamp(vec2<i32>(i, j), vec2<i32>(0, 0), vec2<i32>(i32(g.dims.x) - 1, i32(g.dims.y) - 1));
@@ -33,6 +35,8 @@ struct VsOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) height: f32,
+    // Positive in hollows, negative on ridges (2-sample Laplacian, studs per stud); drives ambient occlusion.
+    @location(3) curvature: f32,
 };
 
 @vertex
@@ -54,6 +58,7 @@ fn vs_terrain(@builtin(vertex_index) vi: u32) -> VsOut {
     out.world = world;
     out.normal = normalize(vec3<f32>(-dhdx, 1.0, -dhdz));
     out.height = h;
+    out.curvature = (h_at(i - 2, j) + h_at(i + 2, j) + h_at(i, j - 2) + h_at(i, j + 2) - 4.0 * h) / (2.0 * s);
     return out;
 }
 
@@ -85,6 +90,35 @@ fn slope_ramp(deg: f32) -> vec3<f32> {
     return mix(steep, cliff, clamp((deg - 35.0) / 20.0, 0.0, 1.0));
 }
 
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash2(i), hash2(i + vec2<f32>(1.0, 0.0)), u.x), mix(hash2(i + vec2<f32>(0.0, 1.0)), hash2(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+
+// Linear colour in rgb, surface variation (0-1) in a.
+fn palette_at(c: vec2<i32>) -> vec4<f32> {
+    let k = clamp(c, vec2<i32>(0, 0), vec2<i32>(i32(g.dims.x) - 1, i32(g.dims.y) - 1));
+    return g.palette[min(textureLoad(materials, k, 0).r, 23u)];
+}
+
+// Roblox blends neighbouring terrain materials, so the material view does too (bilinear over cell centres).
+fn material_blend(p: vec2<f32>) -> vec4<f32> {
+    let q = (p - g.origin_spacing.xz) / g.origin_spacing.w - vec2<f32>(0.5);
+    let c = vec2<i32>(floor(q));
+    // Softness (F64): the blend band around each cell border, 0 = a hard edge at the middle, 1 = across the cell.
+    let half = max(0.5 * g.extra.x, 0.001);
+    let f = smoothstep(vec2<f32>(0.5 - half), vec2<f32>(0.5 + half), fract(q));
+    let top = mix(palette_at(c), palette_at(c + vec2<i32>(1, 0)), f.x);
+    let bottom = mix(palette_at(c + vec2<i32>(0, 1)), palette_at(c + vec2<i32>(1, 1)), f.x);
+    return mix(top, bottom, f.y);
+}
+
 fn line_aa(v: f32) -> f32 {
     let w = max(fwidth(v), 1e-5);
     let d = abs(fract(v + 0.5) - 0.5) / w;
@@ -102,9 +136,27 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
         base = elevation_ramp(clamp((in.height - g.dims.z) / max(g.dims.w - g.dims.z, 1e-3), 0.0, 1.0));
     } else if (mode > 1.5 && mode < 2.5) {
         base = slope_ramp(degrees(acos(clamp(n.y, 0.0, 1.0))));
+    } else if (mode > 3.5 && mode < 4.5) {
+        // Gameplay slope map (F84): walkable / hard / blocked by the angle limits in extra.yz.
+        let deg = degrees(acos(clamp(n.y, 0.0, 1.0)));
+        base = select(select(vec3<f32>(0.62, 0.08, 0.07), vec3<f32>(0.78, 0.55, 0.06), deg <= g.extra.z), vec3<f32>(0.14, 0.45, 0.16), deg <= g.extra.y);
+    } else if (mode > 4.5) {
+        // Curvature (F90): hollows (positive) blue, ridges orange, flat grey.
+        let t = clamp(in.curvature * 3.0, -1.0, 1.0);
+        base = select(mix(vec3<f32>(0.40, 0.40, 0.40), vec3<f32>(0.80, 0.42, 0.10), -t), mix(vec3<f32>(0.40, 0.40, 0.40), vec3<f32>(0.10, 0.30, 0.75), t), t >= 0.0);
     } else if (mode > 2.5) {
-        let m = textureLoad(materials, cell, 0).r;
-        base = g.palette[min(m, 23u)].rgb;
+        let m = material_blend(in.world.xz);
+        let v = m.a;
+        // Surface character per material (variation from the palette): fine grain plus mid-size mottling,
+        // so grass looks patchy, rock streaky and snow nearly even, instead of one flat paint colour.
+        let grain = value_noise(in.world.xz / 5.0) * 0.45 + value_noise(in.world.xz / 17.0) * 0.55;
+        base = m.rgb * (1.0 + v * (grain * 2.0 - 1.0) * 1.4);
+        // Large drifts: sun-dried warm patches and cooler damp ones, scaled by the same variation.
+        let drift = value_noise(in.world.xz / 70.0 + vec2<f32>(17.3, 4.1)) * 0.7 + value_noise(in.world.xz / 260.0) * 0.3;
+        base = mix(base, base * vec3<f32>(1.16, 1.06, 0.78), clamp(v * 2.6 * smoothstep(0.5, 0.8, drift), 0.0, 1.0));
+        base = mix(base, base * vec3<f32>(0.84, 0.95, 1.02), clamp(v * 2.0 * (1.0 - smoothstep(0.2, 0.5, drift)), 0.0, 1.0));
+        // Steep faces show less of the top colour (Roblox textures darken and stretch there).
+        base = base * mix(0.82, 1.0, smoothstep(0.55, 0.9, n.y));
     }
     let sky = vec3<f32>(0.30, 0.33, 0.38);
     let ground = vec3<f32>(0.10, 0.09, 0.085);
@@ -112,7 +164,18 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
     let key = max(dot(n, l), 0.0);
     let fill = max(dot(n, normalize(vec3<f32>(-l.x, 0.35, -l.z))), 0.0) * 0.18;
     let slope_dark = mix(0.72, 1.0, pow(clamp(n.y, 0.0, 1.0), 6.0));
-    var color = base * (ambient * 0.6 + vec3<f32>(1.0, 0.96, 0.90) * key * 1.3 + fill) * slope_dark;
+    // Hollows darken, ridges catch a little more light.
+    let ao = clamp(1.0 - in.curvature * 1.6, 0.55, 1.12);
+    var color = base * (ambient * 0.6 * ao + vec3<f32>(1.0, 0.95, 0.86) * key * 1.3 * mix(0.85, 1.0, ao) + fill) * slope_dark;
+    if (mode > 2.5 && mode < 3.5) {
+        // Soft shoulder so sunlit snow, salt and ice keep their texture instead of clipping to flat white.
+        let over = max(color - vec3<f32>(0.6), vec3<f32>(0.0));
+        color = min(color, vec3<f32>(0.6)) + over / (vec3<f32>(1.0) + over / 0.38);
+    }
+    // Atmospheric haze toward the backdrop, scaled to the camera distance so it reads the same at any zoom.
+    let dist = distance(in.world, g.camera_pos.xyz);
+    let haze = smoothstep(g.camera_pos.w * 0.7, g.camera_pos.w * 3.0, dist) * 0.6;
+    color = mix(color, vec3<f32>(0.060, 0.068, 0.088), haze);
 
     if (g.mode.y > 0.5) {
         let gp = (in.world.xz - g.origin_spacing.xz) / g.origin_spacing.w - vec2<f32>(0.5);
@@ -160,10 +223,14 @@ fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
             color = mix(color, vec3<f32>(1.0, 1.0, 1.0), contour * 0.9);
         }
     }
+    if (g.extra.w > 0.0) {
+        let rf = textureLoad(reference, cell, 0);
+        color = mix(color, rf.rgb, rf.a * g.extra.w);
+    }
     return vec4<f32>(color, 1.0);
 }
 
-// ---- Overlay planes: instance 0 = ground grid, 1 = flatten target disc, 2 = water level ----
+// ---- Overlay planes: instance 0 = ground grid, 1 = flatten target disc, 2 = water level, 3 = background ----
 
 struct OvOut {
     @builtin(position) clip: vec4<f32>,
@@ -178,6 +245,14 @@ fn vs_overlay(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
     );
     let c = corners[vi];
+    var out: OvOut;
+    out.kind = inst;
+    if (inst == 3u) {
+        // Full-screen quad on the far plane (reverse Z); world.y carries the screen height for the gradient.
+        out.clip = vec4<f32>(c, 0.0, 1.0);
+        out.world = vec3<f32>(c.x, c.y, 0.0);
+        return out;
+    }
     var centre: vec2<f32>;
     var half: vec2<f32>;
     var y: f32;
@@ -198,10 +273,8 @@ fn vs_overlay(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32
         y = g.light_dir.w;
     }
     let world = vec3<f32>(centre.x + c.x * half.x, y, centre.y + c.y * half.y);
-    var out: OvOut;
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
-    out.kind = inst;
     return out;
 }
 
@@ -215,6 +288,11 @@ fn grid_line(p: vec2<f32>, cell: f32) -> f32 {
 
 @fragment
 fn fs_overlay(in: OvOut) -> @location(0) vec4<f32> {
+    if (in.kind == 3u) {
+        // Studio-style backdrop: lighter blue-grey at the top fading to near black at the bottom (linear colour).
+        let t = smoothstep(-1.0, 1.0, in.world.y);
+        return vec4<f32>(mix(vec3<f32>(0.011, 0.012, 0.016), vec3<f32>(0.068, 0.074, 0.094), t), 1.0);
+    }
     if (in.kind == 0u) {
         let p = in.world.xz;
         // The terrain owns its footprint; the ground grid only surrounds it.

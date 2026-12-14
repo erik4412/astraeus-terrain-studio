@@ -197,6 +197,8 @@ pub struct ExportContext {
     pub layers: usize,
     pub splines: usize,
     pub meshes: usize,
+    /// Free refuses projects over its limits and adds `FREE_METADATA_LINE` to the metadata.
+    pub edition: astraeus_core::Edition,
 }
 
 pub struct ExportPaths {
@@ -223,6 +225,8 @@ struct Metadata<'a> {
     format: &'static str,
     format_version: u32,
     generator: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    made_with: Option<&'static str>,
     image: serde_json::Value,
     terrain: serde_json::Value,
     elevation: serde_json::Value,
@@ -234,6 +238,7 @@ struct Metadata<'a> {
 
 /// Writes every export file (each replaced atomically). Returns the report.
 pub fn write_export(png_path: &Path, img: &ExportImage, s: &ExportSettings, ctx: &ExportContext) -> Result<ExportReport, ProjectError> {
+    ctx.edition.check_project(ctx.terrain.columns, ctx.terrain.rows, ctx.layers, ctx.splines).map_err(ProjectError::Locked)?;
     let report = analyze(img, s).map_err(ProjectError::Corrupt)?;
     let paths = export_paths(png_path, s.colormap);
     let file = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -256,6 +261,7 @@ pub fn write_export(png_path: &Path, img: &ExportImage, s: &ExportSettings, ctx:
         format: "astraeus-roblox-export",
         format_version: 2,
         generator: concat!("Astraeus Terrain Studio ", env!("CARGO_PKG_VERSION")),
+        made_with: (!ctx.edition.is_pro()).then_some(astraeus_core::limits::FREE_METADATA_LINE),
         image: serde_json::json!({
             "heightmap": file(&paths.heightmap),
             "colormap": paths.colormap.as_ref().map(|p| file(p)),
@@ -326,12 +332,17 @@ fn import_instructions(
         Some(c) => t += &format!("Colormap:  {} (same size, Roblox colour key)\r\n", f(c)),
         None => t += "Colormap:  not exported\r\n",
     }
-    t += "\r\nIn Roblox Studio:\r\n";
-    t += "1. Open the Terrain Editor and choose Import.\r\n";
-    t += "2. Select the heightmap file above.";
-    t += if p.colormap.is_some() { " Under Colormap, select the colormap file.\r\n" } else { "\r\n" };
-    t += &format!("3. Set the region Position to {:.2}, {:.2}, {:.2}\r\n", centre[0], centre[1], centre[2]);
-    t += &format!("4. Set the region Size to     {:.2}, {:.2}, {:.2}  (X, Y, Z studs)\r\n", size[0], size[1], size[2]);
+    t += &format!("Terrain:   {:.0} x {:.0} studs, heights {:.3} .. {:.3} studs\r\n", size[0], size[2], s.min_height, s.max_height);
+    t += "\r\nEXACT VALUES TO TYPE INTO STUDIO\r\n";
+    t += &format!("  Size      X = {:<12.2} Y = {:<12.2} Z = {:.2}   (studs)\r\n", size[0], size[1], size[2]);
+    t += &format!("  Position  X = {:<12.2} Y = {:<12.2} Z = {:.2}\r\n", centre[0], centre[1], centre[2]);
+    t += "  Size X and Z = image pixels x 4 (Studio always maps 1 pixel to 4 studs). Size Y = white - black.\r\n";
+    t += "\r\nSTEPS IN ROBLOX STUDIO\r\n";
+    t += "1. Open the Terrain Editor and go to the Create tab, then choose Import.\r\n";
+    t += "2. Heightmap: select the heightmap file above.";
+    t += if p.colormap.is_some() { " Colormap: select the colormap file.\r\n" } else { "\r\n" };
+    t += "3. Turn OFF Snap to Voxels, so Studio keeps the exact values instead of rounding them to 4 studs.\r\n";
+    t += "4. Type Size X, Y, Z and Position X, Y, Z exactly as listed above.\r\n";
     t += "5. Click Generate.\r\n\r\n";
     t += &format!(
         "Note (TEST-007, measured once, unverified): Studio's heightmap importer placed the terrain about one voxel low in Y and Z. To compensate, request Position {:.2}, {:.2}, {:.2} (Y + 4 and Z + 4). The WorldForger plugin writes voxels itself and is not affected.\r\n\r\n",
@@ -349,7 +360,7 @@ fn import_instructions(
         );
     }
     if r.exceeds_roblox_limit {
-        t += "WARNING: the image exceeds Studio's documented 4096 x 4096 limit.\r\n";
+        t += "WARNING: the image exceeds Roblox's largest heightmap import (4096 x 4096 px = 16,384 x 16,384 studs). Use the Worldforger package for this terrain.\r\n";
     }
     if let Some(w) = ctx.water_level {
         t += &format!("\r\nWater: after import, use the Sea Level tool to fill water up to world Y {:.3}.\r\n", img.origin[1] + w);
@@ -405,10 +416,24 @@ mod tests {
         mats[0] = Material::Snow.index();
         let s = ExportSettings::from_data(&f);
         let img = prepare(&f, &mats, &s).unwrap();
-        let ctx = ExportContext { terrain: *f.spec(), water_level: Some(20.0), layers: 1, splines: 0, meshes: 0 };
+        let free = astraeus_core::Edition::Free;
+        let mut ctx = ExportContext { terrain: *f.spec(), water_level: Some(20.0), layers: 1, splines: 0, meshes: 0, edition: astraeus_core::Edition::Pro };
         let p = dir.join("t.png");
         write_export(&p, &img, &s, &ctx).ok().unwrap();
         let paths = export_paths(&p, true);
+        let line = astraeus_core::limits::FREE_METADATA_LINE;
+        assert!(!std::fs::read_to_string(&paths.metadata).unwrap().contains(line), "Pro metadata has no Free line");
+        let png_pro = std::fs::read(&paths.heightmap).unwrap();
+        ctx.edition = free;
+        write_export(&p, &img, &s, &ctx).ok().unwrap();
+        assert!(std::fs::read_to_string(&paths.metadata).unwrap().contains(line), "Free metadata says so");
+        assert_eq!(std::fs::read(&paths.heightmap).unwrap(), png_pro, "terrain data is not watermarked");
+        // Over the Free limits (a project opened from Pro): refused, nothing replaced.
+        for (cols, layers, splines) in [(513, 1, 0), (64, 4, 0), (64, 1, 2)] {
+            let big = ExportContext { terrain: TerrainSpec { columns: cols, ..*f.spec() }, layers, splines, ..ctx };
+            assert!(matches!(write_export(&dir.join("big.png"), &img, &s, &big), Err(ProjectError::Locked(_))));
+            assert!(!dir.join("big.png").exists());
+        }
         for q in [&paths.heightmap, paths.colormap.as_ref().unwrap(), &paths.metadata, &paths.instructions] {
             assert!(q.exists(), "{}", q.display());
         }

@@ -647,6 +647,73 @@ fn decode_with_image(bytes: &[u8], format: SourceFormat) -> Result<SourceImage, 
     Ok(img)
 }
 
+/// Decodes a colour image (PNG, JPEG or BMP) to RGBA8 (F125). At most 16384 × 16384 pixels.
+pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(b"\x89PNG") {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_transformations(png::Transformations::normalize_to_color8());
+        let mut r = dec.read_info().map_err(|e| e.to_string())?;
+        let (w, h) = (r.info().width, r.info().height);
+        if w > 16384 || h > 16384 {
+            return Err(format!("{w} × {h} pixels is too large"));
+        }
+        let mut buf = vec![0; r.output_buffer_size().ok_or("image too large")?];
+        let info = r.next_frame(&mut buf).map_err(|e| e.to_string())?;
+        let px = &buf[..info.buffer_size()];
+        let rgba: Vec<u8> = match info.color_type {
+            png::ColorType::Rgba => px.to_vec(),
+            png::ColorType::Rgb => px.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+            png::ColorType::GrayscaleAlpha => px.chunks(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+            png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+            png::ColorType::Indexed => return Err("indexed PNG was not expanded".into()),
+        };
+        return Ok((w, h, rgba));
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| format!("not a PNG, JPEG or BMP image: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w > 16384 || h > 16384 {
+        return Err(format!("{w} × {h} pixels is too large"));
+    }
+    Ok((w, h, rgba.into_raw()))
+}
+
+/// Nearest-pixel resample of RGBA8 to `cols × rows` (F125: one pixel per terrain sample, image covering the footprint).
+pub fn resample_rgba(w: u32, h: u32, px: &[u8], cols: u32, rows: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(cols as usize * rows as usize * 4);
+    for j in 0..rows {
+        let sy = ((j as f64 + 0.5) * h as f64 / rows as f64) as usize;
+        for i in 0..cols {
+            let sx = ((i as f64 + 0.5) * w as f64 / cols as f64) as usize;
+            let k = (sy.min(h as usize - 1) * w as usize + sx.min(w as usize - 1)) * 4;
+            out.extend_from_slice(&px[k..k + 4]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod rgba_tests {
+    use super::*;
+
+    #[test]
+    fn colour_images_decode_and_resample() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[255, 0, 0, 0, 0, 255]).unwrap();
+        }
+        let (w, h, px) = decode_rgba(&png_bytes).unwrap();
+        assert_eq!((w, h, px.clone()), (2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]));
+        let r = resample_rgba(w, h, &px, 4, 2);
+        assert_eq!(r.len(), 4 * 2 * 4);
+        assert_eq!((&r[0..4], &r[12..16]), (&[255u8, 0, 0, 255][..], &[0u8, 0, 255, 255][..]), "left red, right blue");
+        assert!(decode_rgba(b"not an image").is_err());
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

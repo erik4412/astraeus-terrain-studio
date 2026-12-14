@@ -12,13 +12,18 @@
 //! | Scrape | lowers toward plane P = mean: Δ = −min(rate·dt·w, max(0, h − P)) | studs/s | fills toward P |
 //! | Terrace | Δ = (terrace(h) − h)·(1 − (1−p)^(dt·w)) | % of gap/s, step studs | — |
 //! | Noise | Δ = ±rate·dt·w·fbm(x, z) | studs/s, feature size studs | inverts |
+//! | Sharpen | Δ = (h − box mean)·(1 − e^(−rate·dt·w)) | passes/s | — |
+//! | Erode | Δ = (1 − e^(−rate·dt·w))·0.2·Σ₄ excess(hₙ − h), excess beyond the talus drop | passes/s, talus ° | — |
+//! | Plateau | Δ = max(0, T − h)·(1 − (1−p)^(dt·w)): raises to T, never cuts | % of gap/s | carves down to T, never fills |
 //!
 //! Shift at stroke start always selects Smooth. Edges: samples outside the
 //! terrain are never written; the smoothing kernel replicates edge samples.
 
+use serde::{Deserialize, Serialize};
+
 use crate::noise::NoiseParams;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Tool {
     RaiseLower,
     Smooth,
@@ -27,10 +32,39 @@ pub enum Tool {
     Scrape,
     Terrace,
     Noise,
+    Sharpen,
+    Erode,
+    Plateau,
+    /// Pinch (F19): pulls terrain toward the brush centre; Ctrl raises a sharp ridge.
+    Pinch,
+    /// Slope (F30): pulls terrain toward a plane at the target angle through the stroke start.
+    Slope,
+    /// Dunes (F34, Pro): asymmetric wind ripples with a gentle windward and a steep lee side.
+    Dunes,
+    /// Rocks (F35): scatters rounded boulders under the brush.
+    Rocks,
+    /// Water erosion (F51, Pro): hydraulic droplets under the brush.
+    Hydro,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 7] = [Tool::RaiseLower, Tool::Smooth, Tool::Flatten, Tool::Clay, Tool::Scrape, Tool::Terrace, Tool::Noise];
+    pub const ALL: [Tool; 15] = [
+        Tool::RaiseLower,
+        Tool::Smooth,
+        Tool::Flatten,
+        Tool::Clay,
+        Tool::Scrape,
+        Tool::Terrace,
+        Tool::Noise,
+        Tool::Sharpen,
+        Tool::Erode,
+        Tool::Plateau,
+        Tool::Pinch,
+        Tool::Slope,
+        Tool::Dunes,
+        Tool::Rocks,
+        Tool::Hydro,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Tool::RaiseLower => "Raise / Lower",
@@ -40,13 +74,23 @@ impl Tool {
             Tool::Scrape => "Scrape",
             Tool::Terrace => "Terrace",
             Tool::Noise => "Noise",
+            Tool::Sharpen => "Sharpen",
+            Tool::Erode => "Erode",
+            Tool::Plateau => "Plateau",
+            Tool::Pinch => "Pinch / Ridge",
+            Tool::Slope => "Slope",
+            Tool::Dunes => "Dunes",
+            Tool::Rocks => "Rocks",
+            Tool::Hydro => "Water erosion",
         }
     }
     pub fn strength_unit(self) -> &'static str {
         match self {
-            Tool::RaiseLower | Tool::Clay | Tool::Scrape | Tool::Noise => " studs/s",
-            Tool::Smooth => " passes/s",
-            Tool::Flatten | Tool::Terrace => " %/s",
+            Tool::RaiseLower | Tool::Clay | Tool::Scrape | Tool::Noise | Tool::Dunes => " studs/s",
+            Tool::Rocks => " rocks/s",
+            Tool::Hydro => " droplets/s per sample",
+            Tool::Smooth | Tool::Sharpen | Tool::Erode => " passes/s",
+            Tool::Flatten | Tool::Terrace | Tool::Plateau | Tool::Pinch | Tool::Slope => " %/s",
         }
     }
     pub fn ctrl_meaning(self) -> Option<&'static str> {
@@ -56,12 +100,17 @@ impl Tool {
             Tool::Scrape => Some("fill"),
             Tool::Noise => Some("invert noise"),
             Tool::Flatten => Some("sample target elevation (click)"),
+            Tool::Plateau => Some("carve down to the level"),
+            Tool::Pinch => Some("raise a sharp ridge"),
+            Tool::Slope => Some("slope upward instead of downhill"),
+            Tool::Dunes => Some("erode the dune pattern"),
+            Tool::Rocks => Some("press pits instead"),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Falloff {
     Smooth,
     Linear,
@@ -93,7 +142,7 @@ impl Falloff {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlattenTarget {
     Fixed,
     StrokeStart,
@@ -110,7 +159,8 @@ pub mod limits {
     pub const STABILIZE: (f32, f32) = (0.0, 500.0);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrushSettings {
     pub radius: f32,
     pub falloff: Falloff,
@@ -127,9 +177,37 @@ pub struct BrushSettings {
     pub terrace_offset: f32,
     /// Fraction of each step occupied by the sloped riser (0 = vertical, 1 = no flats).
     pub terrace_riser: f32,
+    /// Pressure curve (F17): applied pressure = pen pressure ^ gamma. 1 = linear, < 1 soft (light touches count more),
+    /// > 1 firm.
+    pub pressure_gamma: f32,
+    /// Smart smoothing (F14): feature threshold in studs; 0 = plain smoothing. Height differences well above it
+    /// (ridges, cliff edges) are preserved.
+    pub smooth_feature: f32,
+    /// Cliff mode (F13): terrace only where the slope is at least this many degrees (0 = everywhere).
+    pub terrace_cliff_deg: f32,
     pub noise_rate: f32,
     pub noise_size: f32,
     pub noise_seed: u32,
+    pub sharpen_rate: f32,
+    pub erode_rate: f32,
+    /// Steepest slope Erode leaves standing, in degrees.
+    pub erode_talus_deg: f32,
+    /// Plateau shares Flatten's target (mode and elevation).
+    pub plateau_rate: f32,
+    /// Pinch (F19): share of the way toward the centre per second; Ctrl ridge rises at the Raise rate.
+    pub pinch_rate: f32,
+    /// Slope brush (F30): target angle in degrees and share of the gap closed per second.
+    pub slope_deg: f32,
+    pub slope_rate: f32,
+    /// Dunes (F34): build rate (studs/s), crest spacing (studs) and the direction the wind blows toward (degrees, 0 = +X).
+    pub dune_rate: f32,
+    pub dune_wavelength: f32,
+    pub dune_wind_deg: f32,
+    /// Rocks (F35): boulders per second and the largest boulder diameter (studs).
+    pub rock_rate: f32,
+    pub rock_size: f32,
+    /// Water erosion brush (F51): droplets per second per sample under the brush.
+    pub hydro_rate: f32,
     /// Dab spacing as a percentage of the radius.
     pub spacing_pct: f32,
     /// Lazy-mouse distance in studs; 0 disables stabilisation.
@@ -155,15 +233,85 @@ impl Default for BrushSettings {
             terrace_step: 8.0,
             terrace_offset: 0.0,
             terrace_riser: 0.3,
+            terrace_cliff_deg: 0.0,
+            smooth_feature: 0.0,
+            pressure_gamma: 1.0,
             noise_rate: 10.0,
             noise_size: 24.0,
             noise_seed: 1,
+            sharpen_rate: 4.0,
+            erode_rate: 20.0,
+            erode_talus_deg: 32.0,
+            plateau_rate: 0.9,
+            pinch_rate: 0.5,
+            slope_deg: 30.0,
+            slope_rate: 0.8,
+            dune_rate: 6.0,
+            dune_wavelength: 48.0,
+            dune_wind_deg: 0.0,
+            rock_rate: 20.0,
+            rock_size: 8.0,
+            hydro_rate: 4.0,
             spacing_pct: 10.0,
             stabilize: 0.0,
             pressure_strength: true,
             pressure_radius: false,
         }
     }
+}
+
+/// `format` of a brush preset file (`.astbrush`, F11).
+pub const PRESET_FORMAT: &str = "astraeus-brush-preset";
+
+/// A named sculpt tool + its settings, saved and shared as a small JSON file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrushPreset {
+    pub format: String,
+    pub version: u32,
+    pub name: String,
+    pub tool: Tool,
+    pub settings: BrushSettings,
+}
+
+impl BrushPreset {
+    pub fn new(name: impl Into<String>, tool: Tool, settings: BrushSettings) -> Self {
+        Self { format: PRESET_FORMAT.into(), version: 1, name: name.into(), tool, settings: settings.sanitized() }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("preset serialises")
+    }
+
+    /// Reads a preset someone may have shared: checks format and version, cuts the name to 80 characters and
+    /// clamps every setting to the editor's limits. Unknown or missing settings take their defaults.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        if text.len() > 64 * 1024 {
+            return Err("not a brush preset (file too large)".into());
+        }
+        let mut p: BrushPreset = serde_json::from_str(text).map_err(|e| format!("not a brush preset: {e}"))?;
+        if p.format != PRESET_FORMAT || p.version != 1 {
+            return Err("not an Astraeus brush preset (version 1)".into());
+        }
+        p.name = p.name.chars().filter(|c| !c.is_control()).take(80).collect();
+        if p.name.trim().is_empty() {
+            p.name = "Preset".into();
+        }
+        p.settings = p.settings.sanitized();
+        Ok(p)
+    }
+}
+
+/// Built-in presets (F11).
+pub fn builtin_presets() -> Vec<BrushPreset> {
+    let d = BrushSettings::default();
+    vec![
+        BrushPreset::new("Rocky detail", Tool::Noise, BrushSettings { radius: 20.0, falloff: Falloff::Linear, noise_rate: 18.0, noise_size: 6.0, noise_seed: 7, ..d }),
+        BrushPreset::new("Rolling hills", Tool::RaiseLower, BrushSettings { radius: 160.0, falloff: Falloff::Smooth, raise_rate: 8.0, ..d }),
+        BrushPreset::new("Dunes", Tool::Clay, BrushSettings { radius: 60.0, falloff: Falloff::Smooth, clay_rate: 6.0, clay_depth: 1.0, ..d }),
+        BrushPreset::new("Cliffs", Tool::Terrace, BrushSettings { radius: 40.0, falloff: Falloff::Sphere, terrace_rate: 0.6, terrace_step: 16.0, terrace_riser: 0.08, ..d }),
+        BrushPreset::new("Scree slopes", Tool::Erode, BrushSettings { radius: 48.0, erode_rate: 30.0, erode_talus_deg: 35.0, ..d }),
+        BrushPreset::new("Soft blend", Tool::Smooth, BrushSettings { radius: 64.0, falloff: Falloff::Smooth, smooth_rate: 8.0, ..d }),
+    ]
 }
 
 impl BrushSettings {
@@ -180,8 +328,24 @@ impl BrushSettings {
         self.terrace_rate = fix(self.terrace_rate, limits::FRACTION, d.terrace_rate);
         self.terrace_step = fix(self.terrace_step, limits::STEP, d.terrace_step);
         self.terrace_riser = fix(self.terrace_riser, (0.0, 1.0), d.terrace_riser);
+        self.terrace_cliff_deg = fix(self.terrace_cliff_deg, (0.0, 85.0), 0.0);
+        self.smooth_feature = fix(self.smooth_feature, (0.0, 500.0), 0.0);
+        self.pressure_gamma = fix(self.pressure_gamma, (0.2, 5.0), 1.0);
         self.noise_rate = fix(self.noise_rate, limits::RATE, d.noise_rate);
         self.noise_size = fix(self.noise_size, limits::STEP, d.noise_size);
+        self.sharpen_rate = fix(self.sharpen_rate, limits::SMOOTH_RATE, d.sharpen_rate);
+        self.erode_rate = fix(self.erode_rate, limits::SMOOTH_RATE, d.erode_rate);
+        self.erode_talus_deg = fix(self.erode_talus_deg, (1.0, 85.0), d.erode_talus_deg);
+        self.plateau_rate = fix(self.plateau_rate, limits::FRACTION, d.plateau_rate);
+        self.pinch_rate = fix(self.pinch_rate, limits::FRACTION, d.pinch_rate);
+        self.slope_deg = fix(self.slope_deg, (0.0, 80.0), d.slope_deg);
+        self.slope_rate = fix(self.slope_rate, limits::FRACTION, d.slope_rate);
+        self.dune_rate = fix(self.dune_rate, limits::RATE, d.dune_rate);
+        self.dune_wavelength = fix(self.dune_wavelength, (4.0, 2000.0), d.dune_wavelength);
+        self.dune_wind_deg = fix(self.dune_wind_deg, (-360.0, 360.0), 0.0);
+        self.rock_rate = fix(self.rock_rate, (0.5, 500.0), d.rock_rate);
+        self.rock_size = fix(self.rock_size, (1.0, 200.0), d.rock_size);
+        self.hydro_rate = fix(self.hydro_rate, (0.1, 100.0), d.hydro_rate);
         self.spacing_pct = fix(self.spacing_pct, limits::SPACING_PCT, d.spacing_pct);
         self.stabilize = fix(self.stabilize, limits::STABILIZE, 0.0);
         let lim = crate::heightfield::MAX_ABS_COORD;
@@ -200,6 +364,14 @@ impl BrushSettings {
             Tool::Scrape => self.scrape_rate,
             Tool::Terrace => self.terrace_rate * 100.0,
             Tool::Noise => self.noise_rate,
+            Tool::Sharpen => self.sharpen_rate,
+            Tool::Erode => self.erode_rate,
+            Tool::Plateau => self.plateau_rate * 100.0,
+            Tool::Pinch => self.pinch_rate * 100.0,
+            Tool::Slope => self.slope_rate * 100.0,
+            Tool::Dunes => self.dune_rate,
+            Tool::Rocks => self.rock_rate,
+            Tool::Hydro => self.hydro_rate,
         }
     }
     pub fn set_strength(&mut self, tool: Tool, v: f32) {
@@ -211,13 +383,21 @@ impl BrushSettings {
             Tool::Scrape => self.scrape_rate = v,
             Tool::Terrace => self.terrace_rate = v / 100.0,
             Tool::Noise => self.noise_rate = v,
+            Tool::Sharpen => self.sharpen_rate = v,
+            Tool::Erode => self.erode_rate = v,
+            Tool::Plateau => self.plateau_rate = v / 100.0,
+            Tool::Pinch => self.pinch_rate = v / 100.0,
+            Tool::Slope => self.slope_rate = v / 100.0,
+            Tool::Dunes => self.dune_rate = v,
+            Tool::Rocks => self.rock_rate = v,
+            Tool::Hydro => self.hydro_rate = v,
         }
         *self = self.sanitized();
     }
     pub fn strength_range(tool: Tool) -> (f32, f32) {
         match tool {
-            Tool::Smooth => limits::SMOOTH_RATE,
-            Tool::Flatten | Tool::Terrace => (limits::FRACTION.0 * 100.0, limits::FRACTION.1 * 100.0),
+            Tool::Smooth | Tool::Sharpen | Tool::Erode => limits::SMOOTH_RATE,
+            Tool::Flatten | Tool::Terrace | Tool::Plateau | Tool::Pinch | Tool::Slope => (limits::FRACTION.0 * 100.0, limits::FRACTION.1 * 100.0),
             _ => limits::RATE,
         }
     }
@@ -226,6 +406,9 @@ impl BrushSettings {
         match tool {
             Tool::Flatten => self.flatten_rate = 1.0 - (1.0 - self.flatten_rate) / f,
             Tool::Terrace => self.terrace_rate = 1.0 - (1.0 - self.terrace_rate) / f,
+            Tool::Plateau => self.plateau_rate = 1.0 - (1.0 - self.plateau_rate) / f,
+            Tool::Pinch => self.pinch_rate = 1.0 - (1.0 - self.pinch_rate) / f,
+            Tool::Slope => self.slope_rate = 1.0 - (1.0 - self.slope_rate) / f,
             t => self.set_strength(t, self.strength(t) * f),
         }
         *self = self.sanitized();
@@ -242,9 +425,31 @@ pub enum DabOp {
     Scrape { sign: f32 },
     Terrace,
     Noise { sign: f32 },
+    Sharpen,
+    Erode,
+    /// sign > 0 raises toward `target` only; sign < 0 lowers toward it only.
+    Plateau { target: f32, sign: f32 },
+    /// sign > 0 pinches toward the brush centre; sign < 0 raises a sharp ridge.
+    Pinch { sign: f32 },
+    /// Target plane through (x0, z0, h0) falling by `tan` studs per stud along the unit direction (dx, dz).
+    Slope { x0: f32, z0: f32, h0: f32, dx: f32, dz: f32, tan: f32 },
+    /// sign < 0 erodes the pattern.
+    Dunes { sign: f32 },
+    /// sign < 0 presses pits.
+    Rocks { sign: f32 },
+    Hydro,
 }
 
 impl DabOp {
+    /// The slope brush's target plane (F30) anchored at the stroke start (x0, z0, h0). `grad` is the terrain gradient
+    /// there; the plane falls along −grad (downhill), or rises when `ctrl`. Flat ground falls along +X.
+    pub fn slope(s: &BrushSettings, ctrl: bool, x0: f32, z0: f32, h0: f32, grad: (f32, f32)) -> DabOp {
+        let len = grad.0.hypot(grad.1);
+        let (dx, dz) = if len > 1e-4 { (-grad.0 / len, -grad.1 / len) } else { (1.0, 0.0) };
+        let tan = s.slope_deg.to_radians().tan() * if ctrl { -1.0 } else { 1.0 };
+        DabOp::Slope { x0, z0, h0, dx, dz, tan }
+    }
+
     pub fn resolve(tool: Tool, shift: bool, ctrl: bool, s: &BrushSettings, surface_height: f32) -> DabOp {
         if shift {
             return DabOp::Smooth;
@@ -253,16 +458,20 @@ impl DabOp {
         match tool {
             Tool::RaiseLower => DabOp::Raise { sign },
             Tool::Smooth => DabOp::Smooth,
-            Tool::Flatten => DabOp::Flatten {
-                target: match s.flatten_mode {
-                    FlattenTarget::Fixed => s.flatten_elevation,
-                    FlattenTarget::StrokeStart => surface_height,
-                },
-            },
+            Tool::Flatten => DabOp::Flatten { target: flatten_target(s, surface_height) },
+            Tool::Plateau => DabOp::Plateau { target: flatten_target(s, surface_height), sign },
+            Tool::Sharpen => DabOp::Sharpen,
+            Tool::Erode => DabOp::Erode,
             Tool::Clay => DabOp::Clay { sign },
             Tool::Scrape => DabOp::Scrape { sign },
             Tool::Terrace => DabOp::Terrace,
             Tool::Noise => DabOp::Noise { sign },
+            Tool::Pinch => DabOp::Pinch { sign },
+            // Anchored by the caller with DabOp::slope (needs the start point and the downhill direction).
+            Tool::Slope => DabOp::slope(s, ctrl, 0.0, 0.0, surface_height, (0.0, 0.0)),
+            Tool::Dunes => DabOp::Dunes { sign },
+            Tool::Rocks => DabOp::Rocks { sign },
+            Tool::Hydro => DabOp::Hydro,
         }
     }
     pub fn label(self) -> &'static str {
@@ -278,11 +487,29 @@ impl DabOp {
             DabOp::Terrace => "Terrace",
             DabOp::Noise { sign } if sign < 0.0 => "Noise (inverted)",
             DabOp::Noise { .. } => "Noise",
+            DabOp::Sharpen => "Sharpen",
+            DabOp::Erode => "Erode",
+            DabOp::Plateau { sign, .. } if sign < 0.0 => "Plateau (carve)",
+            DabOp::Plateau { .. } => "Plateau",
+            DabOp::Pinch { sign } if sign < 0.0 => "Ridge",
+            DabOp::Pinch { .. } => "Pinch",
+            DabOp::Slope { .. } => "Slope",
+            DabOp::Dunes { .. } => "Dunes",
+            DabOp::Rocks { sign } if sign < 0.0 => "Pits",
+            DabOp::Rocks { .. } => "Rocks",
+            DabOp::Hydro => "Water erosion",
         }
     }
     /// Needs the falloff-weighted mean height under the brush.
     pub fn needs_mean(self) -> bool {
         matches!(self, DabOp::Clay { .. } | DabOp::Scrape { .. })
+    }
+}
+
+fn flatten_target(s: &BrushSettings, surface_height: f32) -> f32 {
+    match s.flatten_mode {
+        FlattenTarget::Fixed => s.flatten_elevation,
+        FlattenTarget::StrokeStart => surface_height,
     }
 }
 
@@ -302,12 +529,25 @@ pub fn terrace_target(h: f32, step: f32, offset: f32, riser: f32) -> f32 {
 }
 
 pub fn noise_params(s: &BrushSettings) -> NoiseParams {
-    NoiseParams { seed: s.noise_seed, feature_size: s.noise_size, amplitude: 1.0, octaves: 3, persistence: 0.5, lacunarity: 2.0, ridged: false }
+    NoiseParams { seed: s.noise_seed, feature_size: s.noise_size, amplitude: 1.0, octaves: 3, persistence: 0.5, lacunarity: 2.0, ridged: false, tile: None }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_round_trip_and_hostile_files_are_tamed() {
+        for p in builtin_presets() {
+            assert_eq!(BrushPreset::from_json(&p.to_json()).unwrap(), p, "{}", p.name);
+        }
+        let evil = r#"{"format":"astraeus-brush-preset","version":1,"name":"x\u0007y","tool":"Noise","settings":{"radius":1e30,"noise_rate":-5}}"#;
+        let p = BrushPreset::from_json(evil).unwrap();
+        assert_eq!((p.name.as_str(), p.settings.radius, p.settings.noise_rate), ("xy", limits::RADIUS.1, limits::RATE.0), "clamped, defaults for the rest");
+        assert_eq!(p.settings.falloff, BrushSettings::default().falloff);
+        assert!(BrushPreset::from_json(r#"{"format":"other","version":1,"name":"a","tool":"Smooth","settings":{}}"#).is_err());
+        assert!(BrushPreset::from_json("not json").is_err());
+    }
 
     #[test]
     fn falloff_bounds() {
@@ -324,6 +564,8 @@ mod tests {
         assert_eq!(DabOp::resolve(Tool::Clay, true, false, &s, 0.0), DabOp::Smooth);
         assert_eq!(DabOp::resolve(Tool::Scrape, false, true, &s, 0.0), DabOp::Scrape { sign: -1.0 });
         assert_eq!(DabOp::resolve(Tool::Flatten, false, false, &s, 7.0), DabOp::Flatten { target: 7.0 });
+        assert_eq!(DabOp::resolve(Tool::Plateau, false, true, &s, 7.0), DabOp::Plateau { target: 7.0, sign: -1.0 });
+        assert_eq!(DabOp::resolve(Tool::Sharpen, true, false, &s, 0.0), DabOp::Smooth);
     }
 
     #[test]

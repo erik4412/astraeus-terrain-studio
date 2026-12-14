@@ -204,6 +204,64 @@ impl PlaceInputs {
     }
 }
 
+/// One scatter placement for the Link package (F6): world x/z, y relative to the datum, yaw in degrees, uniform scale,
+/// and the index into the category list ("<layer> / <species>").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScatterPoint {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub yaw_deg: f32,
+    pub scale: f32,
+    pub category: u32,
+}
+
+/// Bytes per `scatter.points` record: 5 × f32 LE (x, y, z, yaw_deg, scale) + u32 LE category.
+pub const SCATTER_RECORD: usize = 24;
+
+/// Every enabled, valid vegetation layer's placements at its HIGH tier, exactly as the preview and WorldForger
+/// place them (budgets included). Categories are one per species.
+pub fn scatter_points(doc: &Document, heights: &[f32], materials: &[u8]) -> (Vec<String>, Vec<ScatterPoint>) {
+    let inp = PlaceInputs::from_doc(doc, heights, materials);
+    let (mut cats, mut pts) = (Vec::new(), Vec::new());
+    inp.with_ctx(|ctx| {
+        for (i, l) in doc.vegetation.iter().enumerate() {
+            if !l.enabled || l.validate().is_err() {
+                continue;
+            }
+            let base = cats.len() as u32;
+            cats.extend(l.species.iter().map(|s| format!("{} / {}", l.name, s.name)));
+            for p in astraeus_core::vegetation::place::place_layer(ctx, &doc.vegetation, i, l.tiers.high).values().flatten() {
+                pts.push(ScatterPoint { x: p.x as f32, y: p.y as f32, z: p.z as f32, yaw_deg: p.yaw as f32, scale: p.scale as f32, category: base + p.species.saturating_sub(1) });
+            }
+        }
+    });
+    (cats, pts)
+}
+
+/// The `scatter.points` payload bytes.
+pub fn encode_scatter(points: &[ScatterPoint]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(points.len() * SCATTER_RECORD);
+    for p in points {
+        for v in [p.x, p.y, p.z, p.yaw_deg, p.scale] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&p.category.to_le_bytes());
+    }
+    b
+}
+
+pub fn decode_scatter(b: &[u8]) -> Vec<ScatterPoint> {
+    b.as_chunks::<SCATTER_RECORD>()
+        .0
+        .iter()
+        .map(|r| {
+            let f = |k: usize| f32::from_le_bytes([r[k * 4], r[k * 4 + 1], r[k * 4 + 2], r[k * 4 + 3]]);
+            ScatterPoint { x: f(0), y: f(1), z: f(2), yaw_deg: f(3), scale: f(4), category: u32::from_le_bytes([r[20], r[21], r[22], r[23]]) }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +306,21 @@ mod tests {
         assert_eq!(masks[0].1, d.veg_masks["mask.forest"].to_vec());
         let c = p.known.iter().map(|c| c.id.clone()).chain(p.unknown.iter().map(|u| u.0.clone())).filter(|i| i.starts_with("vegetation:")).count();
         assert_eq!(c, 4);
+    }
+
+    #[test]
+    fn scatter_points_match_the_placement_and_round_trip() {
+        let d = doc();
+        let comp = d.composite();
+        let mut mats = vec![];
+        d.resolve_materials(&comp, d.spec.full_rect(), &mut mats);
+        let (cats, pts) = scatter_points(&d, comp.heights(), &mats);
+        assert_eq!(cats.len(), d.vegetation.iter().map(|l| l.species.len()).sum::<usize>());
+        let inp = PlaceInputs::from_doc(&d, comp.heights(), &mats);
+        let n: usize = inp.with_ctx(|c| (0..d.vegetation.len()).map(|i| astraeus_core::vegetation::place::place_layer(c, &d.vegetation, i, d.vegetation[i].tiers.high).values().map(Vec::len).sum::<usize>()).sum());
+        assert_eq!(pts.len(), n, "one record per placement");
+        assert!(!pts.is_empty() && pts.iter().all(|p| (p.category as usize) < cats.len() && p.scale > 0.0));
+        assert_eq!(decode_scatter(&encode_scatter(&pts)), pts);
     }
 
     #[test]

@@ -390,6 +390,67 @@ fn cubic(t: f64) -> [f64; 4] {
     ]
 }
 
+/// How an imported heightmap becomes a layer's delta (F38: Max, Min and Average are Pro).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeightBlend {
+    /// delta = imported (added on top of the terrain).
+    Add,
+    /// delta = imported − current: the result equals the import where the layer applies.
+    SetTerrain,
+    /// delta = max(0, imported − current): only raises toward the import.
+    Max,
+    /// delta = min(0, imported − current): only lowers toward the import.
+    Min,
+    /// delta = (imported − current) / 2: halfway between.
+    Average,
+}
+
+impl HeightBlend {
+    pub const ALL: [HeightBlend; 5] = [HeightBlend::Add, HeightBlend::SetTerrain, HeightBlend::Max, HeightBlend::Min, HeightBlend::Average];
+    pub fn label(self) -> &'static str {
+        match self {
+            HeightBlend::Add => "Add imported heights",
+            HeightBlend::SetTerrain => "Set terrain to imported heights",
+            HeightBlend::Max => "Raise to imported heights (max)",
+            HeightBlend::Min => "Lower to imported heights (min)",
+            HeightBlend::Average => "Average with imported heights",
+        }
+    }
+    /// Pro blend modes (F38).
+    pub fn is_pro(self) -> bool {
+        matches!(self, HeightBlend::Max | HeightBlend::Min | HeightBlend::Average)
+    }
+}
+
+/// The layer delta for `imported` heights blended onto `current` (both on the project grid).
+pub fn blend_delta(blend: HeightBlend, imported: &[f32], current: &[f32]) -> Vec<f32> {
+    imported
+        .iter()
+        .zip(current)
+        .map(|(&i, &c)| match blend {
+            HeightBlend::Add => i,
+            HeightBlend::SetTerrain => i - c,
+            HeightBlend::Max => (i - c).max(0.0),
+            HeightBlend::Min => (i - c).min(0.0),
+            HeightBlend::Average => (i - c) * 0.5,
+        })
+        .collect()
+}
+
+/// A mask (F23) from a grayscale (or colour: luminance) image, resampled to `target` by the import pipeline.
+/// Black = 0, white = 1 over the type's full range (floats: 0–1, clamped); no-data and transparent pixels become 0.
+/// Row 0 of the image is min Z, as for heightmaps.
+pub fn mask_from_image(src: &SourceImage, target: TerrainSpec) -> Result<Vec<f32>, String> {
+    let mut s = ImportSettings::suggest(src);
+    s.interpretation = Interpretation::Normalized;
+    (s.source_min, s.source_max) = src.sample_type.integer_range().unwrap_or((0.0, 1.0));
+    (s.output_min, s.output_max) = (0.0, 1.0);
+    s.nodata_policy = NoDataPolicy::Fill;
+    s.fill_value = 0.0;
+    let r = run(src, &s, Some(target), false)?;
+    Ok(r.heights.heights().iter().map(|v| v.clamp(0.0, 1.0)).collect())
+}
+
 /// Runs the pipeline. `target` overrides the settings' grid (used for layer import into an
 /// existing project and for reduced-size previews); spacing then comes from `target`.
 pub fn run(src: &SourceImage, s: &ImportSettings, target: Option<TerrainSpec>, mask_allowed: bool) -> Result<ImportResult, String> {
@@ -696,6 +757,45 @@ mod tests {
             geo: None,
             notes: vec![],
         }
+    }
+
+    #[test]
+    fn height_blends() {
+        let (imp, cur) = ([10.0, 2.0], [4.0, 6.0]);
+        let d = |b| blend_delta(b, &imp, &cur);
+        assert_eq!(d(HeightBlend::Add), vec![10.0, 2.0]);
+        assert_eq!(d(HeightBlend::SetTerrain), vec![6.0, -4.0]);
+        assert_eq!(d(HeightBlend::Max), vec![6.0, 0.0]);
+        assert_eq!(d(HeightBlend::Min), vec![0.0, -4.0]);
+        assert_eq!(d(HeightBlend::Average), vec![3.0, -2.0]);
+        assert!(HeightBlend::Max.is_pro() && !HeightBlend::SetTerrain.is_pro());
+    }
+
+    #[test]
+    fn mask_from_image_maps_black_to_0_and_white_to_1_on_the_project_grid() {
+        // 8-bit 4 × 2: left half black, right half white; row 0 = min Z.
+        let data = vec![0.0, 0.0, 255.0, 255.0, 0.0, 128.0, 255.0, 255.0];
+        let src = SourceImage {
+            format: SourceFormat::Png,
+            file_name: "m.png".into(),
+            file_bytes: 0,
+            file_crc32: 0,
+            width: 4,
+            height: 2,
+            sample_type: SampleType::U8,
+            channels: vec![Channel { name: "Gray".into(), data: Samples::F32(data) }],
+            nodata: None,
+            geo: None,
+            notes: vec![],
+        };
+        let same = TerrainSpec::from_footprint(16.0, 8.0, 4.0).unwrap();
+        let m = mask_from_image(&src, same).unwrap();
+        assert_eq!((m[0], m[3], m[7]), (0.0, 1.0, 1.0));
+        assert!((m[5] - 128.0 / 255.0).abs() < 1e-3, "grey keeps its level (no stretch)");
+        let big = TerrainSpec::from_footprint(64.0, 32.0, 4.0).unwrap(); // resampled to 16 × 8
+        let m = mask_from_image(&src, big).unwrap();
+        assert_eq!(m.len(), 128);
+        assert!(m[0] < 0.05 && m[15] > 0.95 && m.iter().all(|v| (0.0..=1.0).contains(v)));
     }
 
     fn absolute(src: &SourceImage) -> ImportSettings {
